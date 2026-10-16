@@ -104,6 +104,8 @@ UNNAMED = "Unnamed Server"
 GEO_LOOKUP_URL = "https://api.country.is/{ip}"   # -> {"ip": ..., "country": "BR"}
 FLAG_URL = "https://flagcdn.com/20x15/{cc}.png"  # 20x15 PNG per ISO country code
 GEO_MAX_AGE = 30 * 86400
+# Internet check, used only when no remote server answers: TCP connect (no data sent)
+INTERNET_PROBES = (("1.1.1.1", 443), ("8.8.8.8", 443))
 GEO_RETRY = 60  # seconds before retrying a failed lookup (e.g. while offline)
 LOCAL_CC = "LAN"  # private/loopback addresses: no lookup
 
@@ -116,6 +118,7 @@ STATUS_STYLE = {  # status -> (color, short label, long label)
     "partial": ("#e0a800", "partial", "partial (game port 39389 closed)"),
     "not_ptcgo": ("#8e24aa", "not PTCGO", "answers, but is not a PTCGO server"),
     "offline": ("#c62828", "offline", "offline"),
+    "no_internet": ("#9e9e9e", "no internet", "unknown - you are offline"),
     "testing": ("#5c6bc0", "testing…", "testing…"),
     None: ("#9e9e9e", "-", "not tested"),
 }
@@ -277,6 +280,26 @@ def inspect(server):
 
 def probe(server):
     return inspect(server)[0]
+
+
+def is_local(ip):
+    """True for loopback/private addresses (reachable without internet)."""
+    try:
+        return ip is not None and not ipaddress.ip_address(ip).is_global
+    except ValueError:
+        return False
+
+
+def has_internet(check_remote=True):
+    """False when this computer has no route to the internet or (check_remote) cannot reach it."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(INTERNET_PROBES[0])  # UDP connect only picks a route; nothing is sent
+    except OSError:
+        return False
+    if not check_remote:
+        return True
+    return any(_connect_ms(ip, port) is not None for ip, port in INTERNET_PROBES)
 
 
 # --------------------------------------------------------------------------- #
@@ -737,6 +760,8 @@ class LauncherApp:
         self.status = {}          # server name -> status
         self.net = {}             # server name -> {"ip", "ping", "cc"}
         self.probing = set()      # server names whose background test has not finished
+        self.internet = True      # False = this computer is offline (see has_internet)
+        self.probing_internet = False
         self.geo = GeoCache(GEO_FILE)
         self.flags = {}           # country code -> PhotoImage (None = unavailable)
         self.row_icons = {}       # (status, cc, bars, color) -> composite PhotoImage
@@ -813,6 +838,8 @@ class LauncherApp:
         ttk.Label(head, text="Close the game before connecting - it reads cake.cfg only at startup.",
                   foreground="#666").pack(side="left")
         ttk.Button(head, text="Settings…", command=self.open_settings).pack(side="right")
+        self.inet_lbl = ttk.Label(head, text="", foreground="#c62828")
+        self.inet_lbl.pack(side="right", padx=(0, 10))
 
         # Saved servers
         top = ttk.LabelFrame(main, text="Saved Servers", padding=8)
@@ -964,7 +991,7 @@ class LauncherApp:
         self.combo["values"] = [s["name"] for s in self.store.servers]
         self.tree.delete(*self.tree.get_children())
         for s in self.store.servers:
-            st = self.status.get(s["name"])
+            st = self._shown_status(s["name"])
             net = self.net.get(s["name"], {})
             ping = net.get("ping") if st not in ("testing", None) else None
             self.tree.insert("", "end", iid=s["name"], image=self._net_image(net.get("cc"), ping, st), values=(
@@ -978,7 +1005,7 @@ class LauncherApp:
 
     def _refresh_header(self):
         saved = self._current_saved()
-        st = self.status.get(saved["name"]) if saved else None
+        st = self._shown_status(saved["name"]) if saved else None
         color, _, label = STATUS_STYLE[st]
         self.dot.configure(fg=color)
         self.status_lbl.configure(text=label if saved else "")
@@ -1066,6 +1093,17 @@ class LauncherApp:
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
         self._status(f"{what} copied to clipboard.")
+
+    def _shown_status(self, name):
+        """Status to display: remote servers are 'no internet' (not 'offline') while offline."""
+        st = self.status.get(name)
+        if st == "offline" and not self.internet and not is_local(self.net.get(name, {}).get("ip")):
+            return "no_internet"
+        return st
+
+    def _set_internet(self, ok):
+        self.internet = ok
+        self.inet_lbl.configure(text="" if ok else "⚠ No internet connection")
 
     def _tick(self):
         self._test(list(self.store.servers), quiet=True)  # keeps status and ping current
@@ -1208,6 +1246,8 @@ class LauncherApp:
                 self.status[name] = st
         if chosen is None:
             msg = f"'{target.get('name') or target['hostname']}' looks {target_status}."
+            if not self.internet:
+                msg = "You are offline (no internet connection).\n" + msg
             msg += ("\nNo online server found in the fallback list." if self.fb_var.get()
                     else "\n(Fallback is off.)")
             if not messagebox.askyesno(APP_NAME, msg + "\n\nConnect anyway?"):
@@ -1387,6 +1427,13 @@ class LauncherApp:
 
         for s in servers:
             threading.Thread(target=work, args=(s,), daemon=True).start()
+        if not self.probing_internet:
+            # Remote servers that answered already prove the connection: then only the route is checked.
+            remote_up = any(st not in ("offline", "testing", None) and not is_local(self.net.get(n, {}).get("ip"))
+                            for n, st in self.status.items())
+            self.probing_internet = True
+            threading.Thread(target=lambda: self.events.put(("internet", has_internet(not remote_up))),
+                             daemon=True).start()
 
     def _drain_events(self):
         changed = False
@@ -1400,6 +1447,10 @@ class LauncherApp:
                         self.status[name] = st
                         self.net[name] = net
                         changed = True
+                elif event[0] == "internet":
+                    self.probing_internet = False
+                    changed = changed or event[1] != self.internet
+                    self._set_internet(event[1])
                 elif event[0] == "autoname":
                     self._finish_autoname(event[1])
                 elif event[0] == "connect_done":

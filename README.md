@@ -15,9 +15,10 @@ the launcher rewrites the connection lines of the game's `cake.cfg` and starts t
 
 ## Features
 
-- **Saved servers** with live status: 🟢 online · 🟠 starting · 🟡 partial · 🟣 not a PTCGO server · 🔴 offline
+- **Saved servers** with live status: 🟢 online · 🟠 starting · 🟡 partial · 🟣 not a PTCGO server · 🔴 offline · ⚪ unknown (you are offline)
 - **Last Played** for each server
-- **Ping** with signal bars, and the **country flag** of each server (see [Privacy](#privacy))
+- **Ping** with signal bars, and the **country flag** of each server (see [Privacy](#privacy)), refreshed every 10 seconds
+- **Offline warning** when your own internet connection is down
 - **Fallback**: if the selected server is offline, connect to the next online one (order and members are configurable)
 - **Automatic server name** (leave *Name* empty when saving and it is read from the server)
 - **Share servers** as text (*Copy Info* / *Paste Info*) or as a `.cfg` file (*Import File* / *Export File*)
@@ -77,6 +78,8 @@ once and keeps the answer in `geo.json`, then downloads the flag image from [fla
 These services also see your own IP address. Local and private addresses are never looked up.
 To turn it off, untick **Show each server's country flag** in **Settings…**.
 The ping is the time it takes to open a connection to the server's game port (or its web port if the game port is closed).
+When none of your remote servers answers, the launcher checks your own connection by opening a connection
+to 1.1.1.1 or 8.8.8.8 (port 443) and closing it right away, without sending any data.
 
 ## Where things are stored
 
