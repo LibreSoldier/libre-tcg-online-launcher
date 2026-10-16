@@ -20,6 +20,7 @@ read-only access check. Runs on Linux (Wine), Windows and macOS with the
 standard library only (macOS: use the python.org Python for a working Tk).
 """
 
+import ipaddress
 import json
 import os
 import queue
@@ -33,6 +34,7 @@ import threading
 import time
 import tkinter as tk
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 from pathlib import Path
@@ -72,6 +74,8 @@ GAME_ICON_FILE = CONFIG_DIR / "game_icon.png"  # extracted from the user's own g
 SERVERS_FILE = CONFIG_DIR / "servers.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
 EXPORT_DIR = CONFIG_DIR / "exports"
+GEO_FILE = CONFIG_DIR / "geo.json"     # server IP -> country code cache
+FLAGS_DIR = CONFIG_DIR / "flags"       # flag images, downloaded on first use
 
 # Client layout (2.95.0.5815)
 EXPECTED_VERSION = "2.95.0.5815"
@@ -94,6 +98,15 @@ CFG_KEYS = ("hostname", "versionURL", "assetURL")
 GAME_TCP_PORT = 39389
 PROBE_TIMEOUT = 2.0
 UNNAMED = "Unnamed Server"
+
+# Server country: looked up once per IP and cached in GEO_FILE (refreshed after GEO_MAX_AGE).
+GEO_LOOKUP_URL = "https://api.country.is/{ip}"   # -> {"ip": ..., "country": "BR"}
+FLAG_URL = "https://flagcdn.com/20x15/{cc}.png"  # 20x15 PNG per ISO country code
+GEO_MAX_AGE = 30 * 86400
+LOCAL_CC = "LAN"  # private/loopback addresses: no lookup
+
+# Ping (TCP connect time, ms) -> number of signal bars and their color
+PING_BARS = ((80, 4, "#2e9e44"), (150, 3, "#7cb342"), (250, 2, "#ef6c00"), (float("inf"), 1, "#c62828"))
 
 STATUS_STYLE = {  # status -> (color, short label, long label)
     "online": ("#2e9e44", "online", "online"),
@@ -181,21 +194,55 @@ def _name_from_motd(motd):
     return msg[:40]
 
 
+def _connect_ms(ip, port):
+    """TCP connect time to ip:port in ms, or None when it does not answer."""
+    start = time.perf_counter()
+    try:
+        with socket.create_connection((ip, port), timeout=PROBE_TIMEOUT):
+            return round((time.perf_counter() - start) * 1000)
+    except OSError:
+        return None
+
+
+def resolve(host):
+    """hostname -> IP string (first address), or None."""
+    try:
+        return socket.getaddrinfo(host, GAME_TCP_PORT, type=socket.SOCK_STREAM)[0][4][0]
+    except (OSError, IndexError, UnicodeError):
+        return None
+
+
+def ping_bars(ping):
+    """Ping in ms (None = no answer) -> (bars 0-4, color)."""
+    if ping is None:
+        return 0, "#9e9e9e"
+    return next((bars, color) for limit, bars, color in PING_BARS if ping <= limit)
+
+
 def inspect(server):
-    """Probes a server -> (status, name). See STATUS_STYLE for the statuses.
+    """Probes a server -> (status, name, net). See STATUS_STYLE for the statuses.
+
+    net = {"ip": resolved address or None, "ping": TCP connect time in ms or None}.
+    The ping is measured on the game port; if that is closed, on the HTTP port.
 
     A PTCGO server is recognised by <versionURL>config.json containing
     "serviceID": "pokemon_tcgo" (the original client config format that
     Spirit/CompletePTCGO reproduce); then /health (CompletePTCGO only) says
     whether it finished loading and motd.json gives a display name."""
-    tcp_ok = http_ok = is_ptcgo = False
+    http_ok = is_ptcgo = False
     ready, name = None, ""
-    try:
-        with socket.create_connection((server["hostname"], GAME_TCP_PORT), timeout=PROBE_TIMEOUT):
-            tcp_ok = True
-    except OSError:
-        pass
+    ip = resolve(server["hostname"])
+    ping = _connect_ms(ip, GAME_TCP_PORT) if ip else None
+    tcp_ok = ping is not None
     base = server["versionURL"]
+    if ip and not tcp_ok:
+        url = urllib.parse.urlsplit(base)
+        if url.hostname == server["hostname"]:
+            try:
+                ping = _connect_ms(ip, url.port or (443 if url.scheme == "https" else 80))
+            except ValueError:  # invalid port in the URL
+                pass
+    net = {"ip": ip, "ping": ping}
     try:
         config = _fetch_json(base + "config.json")
         http_ok = True
@@ -218,16 +265,89 @@ def inspect(server):
         except (OSError, ValueError):
             pass
     if not http_ok and not tcp_ok:
-        return "offline", ""
+        return "offline", "", {"ip": ip, "ping": None}
     if not is_ptcgo:
-        return ("not_ptcgo" if http_ok else "partial"), ""
+        return ("not_ptcgo" if http_ok else "partial"), "", net
     if ready is False:
-        return "starting", name
-    return ("online" if tcp_ok else "partial"), name
+        return "starting", name, net
+    return ("online" if tcp_ok else "partial"), name, net
 
 
 def probe(server):
     return inspect(server)[0]
+
+
+# --------------------------------------------------------------------------- #
+# Server country (IP geolocation + flag image), cached in the config folder
+# --------------------------------------------------------------------------- #
+class GeoCache:
+    """IP -> ISO country code. Thread-safe; lookups go to GEO_LOOKUP_URL once per IP."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.failed = set()  # IPs whose lookup failed in this session (not retried until restart)
+        try:
+            self.data = dict(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError):
+            self.data = {}
+
+    def country(self, ip):
+        """Country code (e.g. "BR"), LOCAL_CC for private addresses, or None if unknown."""
+        if not ip:
+            return None
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return None
+        if not addr.is_global:
+            return LOCAL_CC
+        with self.lock:
+            entry = self.data.get(ip)
+            if entry and time.time() - entry.get("ts", 0) < GEO_MAX_AGE:
+                return entry.get("cc")
+            if ip in self.failed:
+                return entry.get("cc") if entry else None
+        cc = None
+        try:
+            reply = _fetch_json(GEO_LOOKUP_URL.format(ip=ip))
+            cc = reply.get("country") if isinstance(reply, dict) else None
+        except (OSError, ValueError):
+            pass
+        with self.lock:
+            if not (isinstance(cc, str) and re.fullmatch(r"[A-Z]{2}", cc)):
+                self.failed.add(ip)
+                return entry.get("cc") if entry else None
+            self.data[ip] = {"cc": cc, "ts": time.time()}
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(self.data, indent=2), encoding="utf-8")
+                tmp.replace(self.path)
+            except OSError:
+                pass
+        return cc
+
+
+def flag_file(cc):
+    """Local PNG of the country's flag, downloaded once; None if unavailable."""
+    if not cc or cc == LOCAL_CC:
+        return None
+    path = FLAGS_DIR / f"{cc.lower()}.png"
+    if path.is_file():
+        return path
+    try:
+        with urllib.request.urlopen(FLAG_URL.format(cc=cc.lower()), timeout=PROBE_TIMEOUT * 2) as resp:
+            data = resp.read(65536)
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return None
+        FLAGS_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(path)
+        return path
+    except OSError:
+        return None
 
 
 # --------------------------------------------------------------------------- #
@@ -582,7 +702,7 @@ class Store:
 
 class Settings:
     DEFAULTS = {"game_path": "", "wine_binary": "", "wine_prefix": "", "wine_env": "WINEDEBUG=-all",
-                "launch_game": True, "close_after_launch": False}
+                "launch_game": True, "close_after_launch": False, "show_country": True}
 
     def __init__(self, path):
         self.path = path
@@ -613,6 +733,10 @@ class LauncherApp:
         self.store = Store(SERVERS_FILE)
         self.settings = Settings(SETTINGS_FILE)
         self.status = {}          # server name -> status
+        self.net = {}             # server name -> {"ip", "ping", "cc"}
+        self.geo = GeoCache(GEO_FILE)
+        self.flags = {}           # country code -> PhotoImage (None = unavailable)
+        self.row_icons = {}       # (status, cc, bars, color) -> composite PhotoImage
         self.events = queue.Queue()
         self.editing = False
         self.auto_urls = ("", "")  # last auto-filled (versionURL, assetURL)
@@ -699,10 +823,12 @@ class LauncherApp:
         self.dot.grid(row=0, column=2, padx=(8, 2))
         self.status_lbl = ttk.Label(top, width=24)
         self.status_lbl.grid(row=0, column=3, sticky="w")
+        self.net_lbl = ttk.Label(top, compound="left", width=16)  # flag + signal bars + ping
+        self.net_lbl.grid(row=0, column=4, sticky="w")
         self.last_lbl = ttk.Label(top, text="Last Played: -")
-        self.last_lbl.grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        self.last_lbl.grid(row=1, column=0, columnspan=5, sticky="w", pady=(4, 0))
         self.game_lbl = ttk.Label(top, text="Game: -")
-        self.game_lbl.grid(row=2, column=0, columnspan=4, sticky="w", pady=(2, 0))
+        self.game_lbl.grid(row=2, column=0, columnspan=5, sticky="w", pady=(2, 0))
 
         # Connection fields
         conn = ttk.LabelFrame(main, text="Connection", padding=8)
@@ -752,11 +878,11 @@ class LauncherApp:
                         variable=self.fb_var, command=self._on_fallback_toggle
                         ).grid(row=0, column=0, columnspan=2, sticky="w")
         self.dots = {st: self._dot_image(style[0]) for st, style in STATUS_STYLE.items()}
-        cols = ("include", "name", "host", "status", "last")
+        cols = ("include", "name", "host", "status", "ping", "last")
         self.tree = ttk.Treeview(fb, columns=cols, show="tree headings", height=5, selectmode="browse")
-        self.tree.column("#0", width=34, minwidth=34, stretch=False, anchor="center")
-        for col, title, width in (("include", "FB", 40), ("name", "Name", 170), ("host", "hostname", 140),
-                                  ("status", "Status", 100), ("last", "Last Played", 100)):
+        self.tree.column("#0", width=74, minwidth=74, stretch=False, anchor="w")
+        for col, title, width in (("include", "FB", 40), ("name", "Name", 150), ("host", "hostname", 120),
+                                  ("status", "Status", 80), ("ping", "Ping", 60), ("last", "Last Played", 100)):
             self.tree.heading(col, text=title)
             self.tree.column(col, width=width, anchor="w", stretch=col in ("name", "host"))
         self.tree.grid(row=1, column=0, sticky="nsew", pady=(6, 0))
@@ -785,6 +911,43 @@ class LauncherApp:
                     img.put(color, (x, y))
         return img
 
+    def _flag_image(self, cc):
+        """PhotoImage of a cached flag (main thread only), or None."""
+        if cc not in self.flags:
+            path = FLAGS_DIR / f"{cc.lower()}.png" if cc and cc != LOCAL_CC else None
+            try:
+                self.flags[cc] = tk.PhotoImage(file=str(path)) if path and path.is_file() else None
+            except tk.TclError:
+                self.flags[cc] = None
+        return self.flags[cc]
+
+    def _net_image(self, cc, ping, status=None):
+        """[status dot] [flag] [signal bars] as one image (a Treeview row has a single image slot)."""
+        bars, color = ping_bars(ping)
+        key = (status, cc, bars, color)
+        if key in self.row_icons:
+            return self.row_icons[key]
+        flag = self._flag_image(cc)
+        dot_w = 18 if status is not False else 0
+        flag_w, bars_w, h = 24, 17, 15
+        img = tk.PhotoImage(width=dot_w + flag_w + bars_w, height=h)
+        if dot_w:
+            img.tk.call(img, "copy", self.dots[status], "-to", 0, 1)
+        if flag:
+            img.tk.call(img, "copy", flag, "-from", 0, 0, min(flag.width(), 20), min(flag.height(), h),
+                        "-to", dot_w, 0)
+        elif cc == LOCAL_CC:  # simple "local network" mark: a small grey monitor
+            img.put("#757575", to=(dot_w + 3, 2, dot_w + 17, 11))
+            img.put("#e0e0e0", to=(dot_w + 4, 3, dot_w + 16, 10))
+            img.put("#757575", to=(dot_w + 8, 11, dot_w + 12, 13))
+            img.put("#757575", to=(dot_w + 6, 13, dot_w + 14, 14))
+        x0 = dot_w + flag_w
+        for i in range(4):  # 4 bars of increasing height, 3 px wide with 1 px gaps
+            top = h - 4 - i * 3 - 1
+            img.put(color if i < bars else "#d0d0d0", to=(x0 + i * 4, top, x0 + i * 4 + 3, h))
+        self.row_icons[key] = img
+        return img
+
     # ---------- state helpers ----------
     def _current_saved(self):
         return self.store.find(self.current_name) if self.current_name else None
@@ -794,9 +957,12 @@ class LauncherApp:
         self.tree.delete(*self.tree.get_children())
         for s in self.store.servers:
             st = self.status.get(s["name"])
-            self.tree.insert("", "end", iid=s["name"], image=self.dots[st], values=(
+            net = self.net.get(s["name"], {})
+            ping = net.get("ping") if st not in ("testing", None) else None
+            self.tree.insert("", "end", iid=s["name"], image=self._net_image(net.get("cc"), ping, st), values=(
                 "✓" if s.get("fallback", True) else "✗", s["name"], s["hostname"],
-                STATUS_STYLE[st][1], relative_time(s.get("last_played"))))
+                STATUS_STYLE[st][1], f"{ping} ms" if ping is not None else "-",
+                relative_time(s.get("last_played"))))
         self._sync_tree_selection()
         self._refresh_header()
         if hasattr(self, "game_lbl"):
@@ -808,6 +974,14 @@ class LauncherApp:
         color, _, label = STATUS_STYLE[st]
         self.dot.configure(fg=color)
         self.status_lbl.configure(text=label if saved else "")
+        net = self.net.get(saved["name"], {}) if saved else {}
+        if saved and st not in ("testing", None):
+            ping, cc = net.get("ping"), net.get("cc")
+            where = "local" if cc == LOCAL_CC else cc or ""
+            text = " · ".join(t for t in (where, f"{ping} ms" if ping is not None else "no ping") if t)
+            self.net_lbl.configure(image=self._net_image(cc, ping, status=False), text=" " + text)
+        else:
+            self.net_lbl.configure(image="", text="")
         self.last_lbl.configure(text=f"Last Played: {relative_time(saved.get('last_played'))}"
                                 if saved else "Last Played: -")
 
@@ -886,7 +1060,7 @@ class LauncherApp:
         self._status(f"{what} copied to clipboard.")
 
     def _tick(self):
-        self._refresh_server_lists()
+        self._test(list(self.store.servers), quiet=True)  # keeps status and ping current
         self.root.after(30000, self._tick)
 
     # ---------- validation ----------
@@ -932,6 +1106,7 @@ class LauncherApp:
             self.store.servers[idx] = server
             if original["name"] != server["name"]:
                 self.status[server["name"]] = self.status.pop(original["name"], None)
+                self.net[server["name"]] = self.net.pop(original["name"], {})
         else:
             server["last_played"] = existing.get("last_played") if existing else None
             server["fallback"] = True
@@ -951,7 +1126,7 @@ class LauncherApp:
                          daemon=True).start()
 
     def _finish_autoname(self, result):
-        status, name = result
+        status, name, _net = result
         base = name if status in ("online", "starting", "partial") and name else UNNAMED
         taken = {s["name"] for s in self.store.servers}
         current = self._current_saved() if self.editing else None
@@ -982,6 +1157,7 @@ class LauncherApp:
         if saved and messagebox.askyesno(APP_NAME, f"Delete '{saved['name']}'?"):
             self.store.servers.remove(saved)
             self.status.pop(saved["name"], None)
+            self.net.pop(saved["name"], None)
             self.store.save()
             self._refresh_server_lists()
             self._select(None)
@@ -1183,13 +1359,20 @@ class LauncherApp:
     def test_all(self):
         self._test(list(self.store.servers))
 
-    def _test(self, servers):
-        for s in servers:
-            self.status[s["name"]] = "testing"
+    def _test(self, servers, quiet=False):
+        """Probes servers in the background. quiet = keep showing the old result meanwhile."""
+        if not quiet:
+            for s in servers:
+                self.status[s["name"]] = "testing"
         self._refresh_server_lists()
+        show_country = self.settings["show_country"]
 
         def work(s):
-            self.events.put(("status", s["name"], probe(s)))
+            st, _name, net = inspect(s)
+            if show_country:
+                net["cc"] = self.geo.country(net["ip"])
+                flag_file(net["cc"])  # download before the UI needs it
+            self.events.put(("status", s["name"], st, net))
 
         for s in servers:
             threading.Thread(target=work, args=(s,), daemon=True).start()
@@ -1200,9 +1383,10 @@ class LauncherApp:
             while True:
                 event = self.events.get_nowait()
                 if event[0] == "status":
-                    _, name, st = event
+                    _, name, st, net = event
                     if self.store.find(name):
                         self.status[name] = st
+                        self.net[name] = net
                         changed = True
                 elif event[0] == "autoname":
                     self._finish_autoname(event[1])
@@ -1286,8 +1470,14 @@ class SettingsDialog:
         ttk.Checkbutton(opts, text="Close the launcher after starting the game", variable=self.close_var
                         ).pack(anchor="w")
 
+        net = ttk.LabelFrame(frame, text="Server List", padding=8)
+        net.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        self.country_var = tk.BooleanVar(value=bool(st["show_country"]))
+        ttk.Checkbutton(net, text="Show each server's country flag (looks up the server IP at api.country.is)",
+                        variable=self.country_var).pack(anchor="w")
+
         btns = ttk.Frame(frame)
-        btns.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        btns.grid(row=5, column=0, sticky="ew", pady=(8, 0))
         self.btn_restore = ttk.Button(btns, text="Restore original cake.cfg", command=self.restore)
         self.btn_restore.pack(side="left")
         ttk.Label(btns, text=f"{BASE_NAME} v{APP_VERSION}", foreground="#888").pack(side="left", padx=12)
@@ -1395,12 +1585,18 @@ class SettingsDialog:
         data["game_path"] = str(self.info["cake"] or path)
         data["launch_game"] = self.launch_var.get()
         data["close_after_launch"] = self.close_var.get()
+        country_changed = data.get("show_country", True) != self.country_var.get()
+        data["show_country"] = self.country_var.get()
         if IS_LINUX:
             data["wine_binary"] = self.wine_vars["binary"].get().strip()
             data["wine_prefix"] = self.wine_vars["prefix"].get().strip()
             data["wine_env"] = self.env_box.get("1.0", "end").strip()
         self.app.settings.save()
         self.app._refresh_game_line()
+        if country_changed:
+            for net in self.app.net.values():
+                net.pop("cc", None)
+            self.app._test(list(self.app.store.servers), quiet=True)
         self.app._status("Settings saved.")
         self.win.destroy()
 

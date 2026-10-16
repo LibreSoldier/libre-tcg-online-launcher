@@ -17,6 +17,7 @@ the launcher rewrites the connection lines of the game's `cake.cfg` and starts t
 
 - **Saved servers** with live status: 🟢 online · 🟠 starting · 🟡 partial · 🟣 not a PTCGO server · 🔴 offline
 - **Last Played** for each server
+- **Ping** with signal bars, and the **country flag** of each server (see [Privacy](#privacy))
 - **Fallback**: if the selected server is offline, connect to the next online one (order and members are configurable)
 - **Automatic server name** (leave *Name* empty when saving and it is read from the server)
 - **Share servers** as text (*Copy Info* / *Paste Info*) or as a `.cfg` file (*Import File* / *Export File*)
@@ -69,11 +70,19 @@ Keep `logo.png` next to `launcher_proto.py`.
 
 Each server has its own accounts. On most private servers the account is created the first time you log in.
 
+## Privacy
+
+To show a server's country, the launcher sends the server's IP address to [country.is](https://country.is)
+once and keeps the answer in `geo.json`, then downloads the flag image from [flagcdn.com](https://flagcdn.com) into `flags/`.
+These services also see your own IP address. Local and private addresses are never looked up.
+To turn it off, untick **Show each server's country flag** in **Settings…**.
+The ping is the time it takes to open a connection to the server's game port (or its web port if the game port is closed).
+
 ## Where things are stored
 
 | | Location |
 |---|---|
-| Servers and settings | Windows `%APPDATA%\ptcgo-launcher` · macOS `~/Library/Application Support/ptcgo-launcher` · Linux `~/.config/ptcgo-launcher` |
+| Servers, settings, country cache and flags | Windows `%APPDATA%\ptcgo-launcher` · macOS `~/Library/Application Support/ptcgo-launcher` · Linux `~/.config/ptcgo-launcher` |
 | Backup of the original `cake.cfg` | next to `cake.cfg`, as `cake.cfg.launcher-backup` |
 
 Once the game is found, the launcher shows the game's own icon, read from your installation and kept only on your computer.
