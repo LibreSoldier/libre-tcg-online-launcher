@@ -104,6 +104,7 @@ UNNAMED = "Unnamed Server"
 GEO_LOOKUP_URL = "https://api.country.is/{ip}"   # -> {"ip": ..., "country": "BR"}
 FLAG_URL = "https://flagcdn.com/20x15/{cc}.png"  # 20x15 PNG per ISO country code
 GEO_MAX_AGE = 30 * 86400
+GEO_RETRY = 60  # seconds before retrying a failed lookup (e.g. while offline)
 LOCAL_CC = "LAN"  # private/loopback addresses: no lookup
 
 # Ping (TCP connect time, ms) -> number of signal bars and their color
@@ -287,7 +288,7 @@ class GeoCache:
     def __init__(self, path):
         self.path = path
         self.lock = threading.Lock()
-        self.failed = set()  # IPs whose lookup failed in this session (not retried until restart)
+        self.failed = {}  # IP -> time of the last failed lookup (retried after GEO_RETRY)
         try:
             self.data = dict(json.loads(path.read_text(encoding="utf-8")))
         except (OSError, ValueError, TypeError):
@@ -307,7 +308,7 @@ class GeoCache:
             entry = self.data.get(ip)
             if entry and time.time() - entry.get("ts", 0) < GEO_MAX_AGE:
                 return entry.get("cc")
-            if ip in self.failed:
+            if time.time() - self.failed.get(ip, 0) < GEO_RETRY:
                 return entry.get("cc") if entry else None
         cc = None
         try:
@@ -317,7 +318,7 @@ class GeoCache:
             pass
         with self.lock:
             if not (isinstance(cc, str) and re.fullmatch(r"[A-Z]{2}", cc)):
-                self.failed.add(ip)
+                self.failed[ip] = time.time()
                 return entry.get("cc") if entry else None
             self.data[ip] = {"cc": cc, "ts": time.time()}
             try:
@@ -914,22 +915,27 @@ class LauncherApp:
         return img
 
     def _flag_image(self, cc):
-        """PhotoImage of a cached flag (main thread only), or None."""
+        """PhotoImage of a cached flag (main thread only), or None.
+
+        Missing flags are not remembered, so a flag downloaded later (e.g. once the
+        connection is back) shows up on the next refresh."""
         if cc not in self.flags:
             path = FLAGS_DIR / f"{cc.lower()}.png" if cc and cc != LOCAL_CC else None
+            if not (path and path.is_file()):
+                return None
             try:
-                self.flags[cc] = tk.PhotoImage(file=str(path)) if path and path.is_file() else None
+                self.flags[cc] = tk.PhotoImage(file=str(path))
             except tk.TclError:
-                self.flags[cc] = None
+                return None
         return self.flags[cc]
 
     def _net_image(self, cc, ping, status=None):
         """[status dot] [flag] [signal bars] as one image (a Treeview row has a single image slot)."""
         bars, color = ping_bars(ping)
-        key = (status, cc, bars, color)
+        flag = self._flag_image(cc)
+        key = (status, cc, flag is not None, bars, color)
         if key in self.row_icons:
             return self.row_icons[key]
-        flag = self._flag_image(cc)
         dot_w = 18 if status is not False else 0
         flag_w, bars_w, h = 24, 17, 15
         img = tk.PhotoImage(width=dot_w + flag_w + bars_w, height=h)
