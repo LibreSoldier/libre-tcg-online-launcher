@@ -97,6 +97,7 @@ CAKE_TEMPLATE = (
 CFG_KEYS = ("hostname", "versionURL", "assetURL")
 GAME_TCP_PORT = 39389
 PROBE_TIMEOUT = 2.0
+STATUS_REFRESH_MS = 10000  # status and ping of every saved server are re-tested this often
 UNNAMED = "Unnamed Server"
 
 # Server country: looked up once per IP and cached in GEO_FILE (refreshed after GEO_MAX_AGE).
@@ -734,6 +735,7 @@ class LauncherApp:
         self.settings = Settings(SETTINGS_FILE)
         self.status = {}          # server name -> status
         self.net = {}             # server name -> {"ip", "ping", "cc"}
+        self.probing = set()      # server names whose background test has not finished
         self.geo = GeoCache(GEO_FILE)
         self.flags = {}           # country code -> PhotoImage (None = unavailable)
         self.row_icons = {}       # (status, cc, bars, color) -> composite PhotoImage
@@ -749,7 +751,7 @@ class LauncherApp:
         self._refresh_server_lists()
         self._select(self.store.servers[0]["name"] if self.store.servers else None)
         self.root.after(100, self._drain_events)
-        self.root.after(30000, self._tick)
+        self.root.after(STATUS_REFRESH_MS, self._tick)
         self._first_run_detect()
         self._refresh_game_line()
         self.test_all()
@@ -1061,7 +1063,7 @@ class LauncherApp:
 
     def _tick(self):
         self._test(list(self.store.servers), quiet=True)  # keeps status and ping current
-        self.root.after(30000, self._tick)
+        self.root.after(STATUS_REFRESH_MS, self._tick)
 
     # ---------- validation ----------
     def _fields_server(self):
@@ -1361,9 +1363,12 @@ class LauncherApp:
 
     def _test(self, servers, quiet=False):
         """Probes servers in the background. quiet = keep showing the old result meanwhile."""
-        if not quiet:
+        if quiet:  # periodic refresh: skip servers still being tested (offline ones can take seconds)
+            servers = [s for s in servers if s["name"] not in self.probing]
+        else:
             for s in servers:
                 self.status[s["name"]] = "testing"
+        self.probing.update(s["name"] for s in servers)
         self._refresh_server_lists()
         show_country = self.settings["show_country"]
 
@@ -1384,6 +1389,7 @@ class LauncherApp:
                 event = self.events.get_nowait()
                 if event[0] == "status":
                     _, name, st, net = event
+                    self.probing.discard(name)
                     if self.store.find(name):
                         self.status[name] = st
                         self.net[name] = net
