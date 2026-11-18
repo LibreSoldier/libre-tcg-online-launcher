@@ -1503,6 +1503,21 @@ def manual_plugin(entry):
     return dlls[0], None
 
 
+def remove_manual_mod(game_dir, entry):
+    """Deletes a hand-added mod: entry is its folder or DLL right inside BepInEx/plugins.
+    Anything else is refused (ValueError), so nothing outside the plugins folder is touched."""
+    plugins = (Path(game_dir) / BEPINEX_DIR / "plugins").resolve()
+    entry = Path(entry)
+    if entry.is_symlink() or entry.resolve().parent != plugins or entry.name == MODS_RECORD:
+        raise ValueError(f"{entry} is not a mod in {plugins}")
+    if entry.is_dir():
+        shutil.rmtree(entry)
+    elif entry.is_file() and entry.suffix.lower() == ".dll":
+        entry.unlink()
+    else:
+        raise ValueError(f"{entry} is not a mod folder or DLL")
+
+
 def mod_dll(game_dir, guid, meta=None):
     """A copy of the mod's DLL to read: the launcher's download (meta = its mod.json),
     else the one in the game's plugins folder. None when there is none."""
@@ -2962,7 +2977,8 @@ class ModsTab:
                 rows.append({"mod": {"guid": guid, "name": name, "version": version, "url": ""},
                              "kind": "manual", "type": "Manual", "origin": "-", "wanted": "-",
                              "installed": version or "-", "status": "Active", "source": "added by hand",
-                             "dll": dll, "folder": entry if entry.is_dir() else entry.parent})
+                             "dll": dll, "folder": entry if entry.is_dir() else entry.parent,
+                             "entry": entry})
         note = f"{len(inv)} mod(s) downloaded by the launcher" + (
             "" if game_dir else " - set the game location to see what the game uses")
         self._fill(rows, note + (" - checking servers…" if fetch and servers else ""))
@@ -3040,7 +3056,7 @@ class ModsTab:
         row = self._selected()
         can_install = bool(row and self.mode and self.mode[0] == "server" and row["kind"] != "manual"
                            and row["status"] != "Installed")
-        can_remove = bool(row and row["kind"] in ("optional", "required", "client", "server")
+        can_remove = bool(row and row["kind"] in ("optional", "required", "client", "server", "manual")
                           and (row["kind"] not in ("optional", "required") or row["status"] != "Not Installed"))
         self.btn_install.configure(state="normal" if can_install else "disabled",
                                    text="Update" if row and row["status"] == "Outdated" else "Install")
@@ -3098,6 +3114,8 @@ class ModsTab:
             self.app._status(f"{mod['name']} turned off for this server (applied on Connect).")
             self.refresh()
             return True
+        if row["kind"] == "manual":
+            return self._remove_manual(row, parent)
         what = ("It is also removed from the game folder." if self._game_dir() else "")
         if row["kind"] == "server":
             what += "\nServers that require it will ask to download it again."
@@ -3117,6 +3135,29 @@ class ModsTab:
         except (OSError, ValueError) as e:
             messagebox.showerror(APP_NAME, f"Could not remove it:\n{e}")
         self.app._status(f"{mod.get('name', mod['guid'])} removed.")
+        self.refresh()
+        return True
+
+    def _remove_manual(self, row, parent=None):
+        """A mod added to BepInEx/plugins by hand: deletes its folder (or DLL) from the game."""
+        mod, entry = row["mod"], Path(row["entry"])
+        parent = parent or self.app.root
+        name = mod.get("name", mod["guid"])
+        if self.app._running_games():
+            messagebox.showinfo(APP_NAME, f"Close the game before removing {name}: the game is using its file.",
+                                parent=parent)
+            return False
+        if not messagebox.askyesno(
+                APP_NAME, f"Remove {name} from the game?\n\nIt was added by hand, so the launcher has no copy "
+                          f"of it and can't bring it back. This deletes:\n{entry}",
+                icon="warning", parent=parent):
+            return False
+        try:
+            remove_manual_mod(self._game_dir(), entry)
+        except (OSError, ValueError) as e:
+            messagebox.showerror(APP_NAME, f"Could not remove it:\n{e}", parent=parent)
+            return False
+        self.app._status(f"{name} removed from the game.")
         self.refresh()
         return True
 
@@ -3266,8 +3307,8 @@ class ModMenu:
         required = [u["server"] for u in uses if u["required"]]
         if manual:
             toggle_text, can_toggle = "Disable", False
-            note = ("Added to the game by hand, so the launcher doesn't manage it. To remove it, "
-                    "delete its folder (Folder button).")
+            note = ("Added to the game by hand, so the launcher doesn't manage it: it can't be disabled, "
+                    "and Remove deletes it for good.")
         elif client:
             on = prefs.client_on(self.guid)
             toggle_text, can_toggle = ("Disable" if on else "Enable"), True
@@ -3288,8 +3329,7 @@ class ModMenu:
 
         bar = ttk.Frame(f)
         bar.pack(fill="x", pady=(12, 0))
-        ttk.Button(bar, text="Remove", command=self.remove,
-                   state="disabled" if manual else "normal").pack(side="left")
+        ttk.Button(bar, text="Remove", command=self.remove).pack(side="left")
         ttk.Button(bar, text=toggle_text, command=self.toggle,
                    state="normal" if can_toggle else "disabled").pack(side="left", padx=(6, 0))
         ttk.Button(bar, text="Close", command=self.win.destroy).pack(side="right")

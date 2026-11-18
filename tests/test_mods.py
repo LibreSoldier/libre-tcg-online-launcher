@@ -363,6 +363,29 @@ class DependenciesTest(unittest.TestCase):
             (tmp / "junk" / "a.dll").write_bytes(b"MZ not a plugin")
             self.assertEqual(lp.manual_plugin(tmp / "junk"), (tmp / "junk" / "a.dll", None))
 
+    def test_remove_manual_mod(self):
+        with tempfile.TemporaryDirectory() as game:
+            plugins = Path(game) / lp.BEPINEX_DIR / "plugins"
+            (plugins / "hand.mod").mkdir(parents=True)
+            (plugins / "hand.mod" / "Hand.dll").write_bytes(b"x")
+            (plugins / "Loose.dll").write_bytes(b"x")
+            (plugins / "notes.txt").write_text("x")
+            outside = Path(game) / "Other.dll"
+            outside.write_bytes(b"x")
+            lp.remove_manual_mod(game, plugins / "hand.mod")
+            lp.remove_manual_mod(game, plugins / "Loose.dll")
+            self.assertEqual(sorted(p.name for p in plugins.iterdir()), ["notes.txt"])
+            for bad in (outside, plugins / "notes.txt", plugins / "hand.mod" / ".." / ".." / "Other.dll",
+                        plugins / lp.MODS_RECORD):
+                with self.assertRaises(ValueError):
+                    lp.remove_manual_mod(game, bad)
+            self.assertTrue(outside.exists())
+            link = plugins / "link"
+            link.symlink_to(Path(game))
+            with self.assertRaises(ValueError):
+                lp.remove_manual_mod(game, link)
+            self.assertTrue(outside.exists())
+
     def test_read_plugin_dependencies(self):
         # tests/fixtures/DepsTest.dll is DepsTest.cs built against BepInEx 5.4.23
         dll = Path(__file__).parent / "fixtures" / "DepsTest.dll"
