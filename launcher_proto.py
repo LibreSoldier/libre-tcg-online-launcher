@@ -1483,6 +1483,26 @@ def mod_logo(mod, dll=None):
     return None
 
 
+def manual_plugin(entry):
+    """A mod added to BepInEx/plugins by hand (a folder with DLLs, or a DLL): (dll, info),
+    where info is read_plugin_info of the first DLL that declares a plugin (else None).
+    None when the entry holds no DLL."""
+    entry = Path(entry)
+    if entry.is_dir():
+        dlls = sorted(entry.glob("*.dll"))
+    elif entry.suffix.lower() == ".dll" and entry.is_file():
+        dlls = [entry]
+    else:
+        return None
+    if not dlls:
+        return None
+    for dll in dlls:
+        info = read_plugin_info(dll)
+        if info:
+            return dll, info
+    return dlls[0], None
+
+
 def mod_dll(game_dir, guid, meta=None):
     """A copy of the mod's DLL to read: the launcher's download (meta = its mod.json),
     else the one in the game's plugins folder. None when there is none."""
@@ -2932,9 +2952,17 @@ class ModsTab:
             for entry in sorted(plugins.iterdir()):
                 if entry.name == MODS_RECORD or entry.name in record:
                     continue
-                rows.append({"mod": {"guid": entry.name, "name": entry.name, "url": ""}, "kind": "manual",
-                             "type": "Manual", "origin": "-", "wanted": "-", "installed": "-",
-                             "status": "Active", "source": "added by hand"})
+                found = manual_plugin(entry)
+                if found is None:
+                    continue
+                dll, info = found
+                guid, name, version = info or (entry.name, entry.name, "")
+                if guid in record:
+                    continue
+                rows.append({"mod": {"guid": guid, "name": name, "version": version, "url": ""},
+                             "kind": "manual", "type": "Manual", "origin": "-", "wanted": "-",
+                             "installed": version or "-", "status": "Active", "source": "added by hand",
+                             "dll": dll, "folder": entry if entry.is_dir() else entry.parent})
         note = f"{len(inv)} mod(s) downloaded by the launcher" + (
             "" if game_dir else " - set the game location to see what the game uses")
         self._fill(rows, note + (" - checking servers…" if fetch and servers else ""))
@@ -3000,7 +3028,7 @@ class ModsTab:
 
     def _on_double_click(self, event):
         row = self.rows.get(self.tree.identify_row(event.y))
-        if row and self.mode == ("all",) and row["kind"] in ("server", "client"):
+        if row and self.mode == ("all",) and row["kind"] in ("server", "client", "manual"):
             self.open_mod_menu(row)
             return "break"
 
@@ -3023,7 +3051,7 @@ class ModsTab:
                                   text="Enable" if client and row["status"] == "Disabled" else "Disable")
         if row:
             mod = row["mod"]
-            text = mod_description(mod)
+            text = mod_description(mod, row.get("dll"))
             if mod.get("url") and mod["url"] != "file":
                 text = (text + "\n" if text else "") + mod["url"]
             self.detail.configure(text=text, foreground="#444")
@@ -3157,12 +3185,18 @@ class ModMenu:
     def _uses(self):
         return mod_server_uses(self.guid, self.app.store.servers, ModPrefs())
 
+    def _dll(self):
+        """The DLL to read the mod's details from (a hand-added mod brings its own)."""
+        mod = self.row["mod"]
+        return self.row.get("dll") or mod_dll(self.tab._game_dir(), self.guid, mod if "sha256" in mod else None)
+
     def build(self):
         for child in self.body.winfo_children():
             child.destroy()
         f, row, mod = self.body, self.row, self.row["mod"]
         prefs, inv = ModPrefs(), mod_inventory()
         client = row["kind"] == "client"
+        manual = row["kind"] == "manual"
         uses = self._uses()
         self.win.title(f"{mod.get('name', self.guid)} - {APP_NAME}")
         game_dir = self.game_dir = self.tab._game_dir()
@@ -3174,7 +3208,7 @@ class ModMenu:
             self.logo_label.configure(image=self.photo)
             self.logo_label.pack(side="left", padx=(0, 10))
         else:
-            logo = mod_logo(mod, mod_dll(game_dir, self.guid, mod if "sha256" in mod else None))
+            logo = mod_logo(mod, self._dll())
             if logo and not getattr(self, "logo_requested", False):
                 self.logo_requested = True
                 self._load_logo(logo)
@@ -3186,7 +3220,7 @@ class ModMenu:
         ttk.Button(head, image=self.icons["gear"], text="Settings", compound="left",
                    command=self.open_config, state="normal" if game_dir else "disabled"
                    ).pack(side="right", padx=(0, 6))
-        description = mod_description(mod, mod_dll(game_dir, self.guid, mod if "sha256" in mod else None))
+        description = mod_description(mod, self._dll())
         if description:
             ttk.Label(f, text=description, wraplength=520, justify="left").pack(anchor="w", pady=(6, 0))
         active = read_mods_record(game_dir).get(self.guid) if game_dir else None
@@ -3194,7 +3228,8 @@ class ModMenu:
         facts = [("ID", self.guid),
                  ("Type", row["type"]),
                  ("Downloaded", ", ".join(versions) or "-"),
-                 ("In the game", f"active ({active.get('version')})" if active else "not active")]
+                 ("In the game", f"active ({active.get('version')})" if active else
+                  f"active ({mod.get('version') or '?'}, added by hand)" if manual else "not active")]
         if client:
             facts.append(("Use", "on every server" if prefs.client_on(self.guid) else "disabled"))
         if mod.get("url") and mod["url"] != "file":
@@ -3229,7 +3264,11 @@ class ModMenu:
         # the servers that only support them (servers that require them can't do without).
         supported = [u for u in uses if not u["required"]]
         required = [u["server"] for u in uses if u["required"]]
-        if client:
+        if manual:
+            toggle_text, can_toggle = "Disable", False
+            note = ("Added to the game by hand, so the launcher doesn't manage it. To remove it, "
+                    "delete its folder (Folder button).")
+        elif client:
             on = prefs.client_on(self.guid)
             toggle_text, can_toggle = ("Disable" if on else "Enable"), True
             note = ""
@@ -3249,7 +3288,8 @@ class ModMenu:
 
         bar = ttk.Frame(f)
         bar.pack(fill="x", pady=(12, 0))
-        ttk.Button(bar, text="Remove", command=self.remove).pack(side="left")
+        ttk.Button(bar, text="Remove", command=self.remove,
+                   state="disabled" if manual else "normal").pack(side="left")
         ttk.Button(bar, text=toggle_text, command=self.toggle,
                    state="normal" if can_toggle else "disabled").pack(side="left", padx=(6, 0))
         ttk.Button(bar, text="Close", command=self.win.destroy).pack(side="right")
@@ -3275,7 +3315,7 @@ class ModMenu:
 
         ttk.Label(f, text="Needs", font=("TkDefaultFont", 10, "bold")).pack(anchor="w", pady=(10, 2))
         lines = [("BepInEx 5 (mod loader)", "installed by the launcher on Connect", False)]
-        dll = mod_dll(game_dir, self.guid, newest.get(self.guid))
+        dll = self.row.get("dll") or mod_dll(game_dir, self.guid, newest.get(self.guid))
         deps = read_plugin_dependencies(dll) if dll else []
         for guid, minimum, hard in deps:
             what = name_of(guid) + (f" {minimum} or newer" if minimum else "")
@@ -3364,7 +3404,7 @@ class ModMenu:
             messagebox.showerror(APP_NAME, f"Could not open {path}:\n{e}", parent=self.win)
 
     def open_folder(self):
-        folder = mod_folder(self.game_dir, self.guid)
+        folder = self.row.get("folder") or mod_folder(self.game_dir, self.guid)
         if folder is None:
             messagebox.showinfo(APP_NAME, "This mod isn't in the game or in the launcher's downloads.",
                                 parent=self.win)

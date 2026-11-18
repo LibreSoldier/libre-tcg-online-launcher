@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -343,6 +344,25 @@ class ModDetailsTest(unittest.TestCase):
 
 
 class DependenciesTest(unittest.TestCase):
+    def test_manual_plugin(self):
+        fixture = Path(__file__).parent / "fixtures" / "DepsTest.dll"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            folder = tmp / "whatever-name"
+            folder.mkdir()
+            shutil.copy(fixture, folder / "DepsTest.dll")
+            dll, info = lp.manual_plugin(folder)
+            self.assertEqual(dll, folder / "DepsTest.dll")
+            self.assertEqual(info[0], "t.deps")
+            self.assertEqual(lp.manual_plugin(folder / "DepsTest.dll")[1], info)  # a DLL right in plugins/
+            (tmp / "empty").mkdir()
+            self.assertIsNone(lp.manual_plugin(tmp / "empty"))
+            (tmp / "notes.txt").write_text("x")
+            self.assertIsNone(lp.manual_plugin(tmp / "notes.txt"))
+            (tmp / "junk").mkdir()
+            (tmp / "junk" / "a.dll").write_bytes(b"MZ not a plugin")
+            self.assertEqual(lp.manual_plugin(tmp / "junk"), (tmp / "junk" / "a.dll", None))
+
     def test_read_plugin_dependencies(self):
         # tests/fixtures/DepsTest.dll is DepsTest.cs built against BepInEx 5.4.23
         dll = Path(__file__).parent / "fixtures" / "DepsTest.dll"
