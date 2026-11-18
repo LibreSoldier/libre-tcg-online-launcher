@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -181,14 +182,25 @@ class ModsTest(unittest.TestCase):
         self.prefs.remember_list(lp.server_key(c), {"mods": [dict(self.mod(guid="opt.mod"), optional=True)]})
         lp.cache_mod(self.mod())
         inv = lp.mod_inventory()
-        self.assertEqual(lp.mod_origins("libretcg.mod", [a, b, c], self.prefs, inv), ("A", "Yes"))
-        self.assertEqual(lp.mod_origins("opt.mod", [a, b, c], self.prefs, inv), ("C (optional)", "No"))
-        self.assertEqual(lp.mod_origins("nobody.mod", [a, b, c], self.prefs, inv), ("-", "-"))
+        R, S = lp.SERVER_REQUIRED, lp.SERVER_SUPPORTED
+        self.assertEqual(lp.mod_origins("libretcg.mod", [a, b, c], self.prefs, inv), (R, "A", "Yes"))
+        self.assertEqual(lp.mod_origins("opt.mod", [a, b, c], self.prefs, inv), (S, "C", "No"))
+        self.assertEqual(lp.mod_origins("nobody.mod", [a, b, c], self.prefs, inv), ("Server", "-", "-"))
         self.prefs.remember_list(lp.server_key(b), {"mods": [new]})  # B wants a newer version
-        self.assertEqual(lp.mod_origins("libretcg.mod", [a, b, c], self.prefs, inv), ("Multiple", "No"))
+        self.assertEqual(lp.mod_origins("libretcg.mod", [a, b, c], self.prefs, inv), (R, "Multiple", "No"))
         lp.cache_mod(new)
         self.assertEqual(lp.mod_origins("libretcg.mod", [a, b, c], self.prefs, lp.mod_inventory()),
-                         ("Multiple", "Yes"))
+                         (R, "Multiple", "Yes"))
+        # C only supports it: still Required; the mod menu lists who requires and who supports
+        self.prefs.remember_list(lp.server_key(c), {"mods": [dict(self.mod(), optional=True)]})
+        self.assertEqual(lp.mod_origins("libretcg.mod", [c, a, b], self.prefs, lp.mod_inventory()),
+                         (R, "Multiple", "Yes"))
+        self.assertEqual(lp.mod_origins("libretcg.mod", [c], self.prefs, lp.mod_inventory()), (S, "C", "Yes"))
+        uses = lp.mod_server_uses("libretcg.mod", [c, a, b], self.prefs)
+        self.assertEqual([(u["server"], u["required"], u["version"], u["on"]) for u in uses],
+                         [("A", True, "0.2.0", True), ("B", True, "0.3.0", True), ("C", False, "0.2.0", False)])
+        self.prefs.set_optional(lp.server_key(c), "libretcg.mod", True)
+        self.assertTrue(lp.mod_server_uses("libretcg.mod", [c], self.prefs)[0]["on"])
 
     def test_inventory_and_status(self):
         old, new = self.mod(), self.mod(version="0.3.0", data=b"dll-0.3.0")
@@ -225,9 +237,13 @@ class ModsTest(unittest.TestCase):
         self.assertEqual(lp.read_plugin_info(dll), ("libretcg.mod", "LibreTCG Mod", "0.2.0"))
         dll.write_bytes(b"\x01\x00\x03abc\x03def\x03xyz")  # third string is not a version
         self.assertIsNone(lp.read_plugin_info(dll))
-        real = Path.home() / "Games/libre-tcg-mod/bin/Release/net471/LibreTcgMod.dll"
-        if real.is_file():
-            self.assertEqual(lp.read_plugin_info(real), ("libretcg.mod", "LibreTCG Mod", "0.2.0"))
+        repo = Path.home() / "Games/libre-tcg-mod"
+        real = repo / "bin/Release/net471/LibreTcgMod.dll"
+        if real.is_file() and (repo / "Plugin.cs").is_file():  # the built mod, whatever its version
+            source = (repo / "Plugin.cs").read_text()
+            name = re.search(r'Name = "([^"]+)"', source).group(1)
+            version = re.search(r'Version = "([^"]+)"', source).group(1)
+            self.assertEqual(lp.read_plugin_info(real), ("libre.support", name, version))
 
     def test_catalog_and_optional_validation(self):
         catalog = self.files / "catalog.json"
@@ -250,6 +266,142 @@ class ModsTest(unittest.TestCase):
         lp._wine_dll_overrides(env, self.game)
         self.assertEqual(env["WINEDLLOVERRIDES"], "winhttp=n,b")
 
+
+
+class NewGameWindowTest(unittest.TestCase):
+    def test_same_server(self):
+        a = {"name": "A", "hostname": "Example.org", "versionURL": "http://example.org:8010/"}
+        self.assertTrue(lp.same_server(a, {"name": "B", "hostname": "example.org",
+                                           "versionURL": "http://example.org:8010"}))
+        self.assertFalse(lp.same_server(a, dict(a, hostname="other.org")))
+        self.assertFalse(lp.same_server(a, dict(a, versionURL="http://example.org:8011/")))
+
+    def test_active_mods_signature(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            self.assertEqual(lp.active_mods_signature(game), frozenset())
+            self.assertEqual(lp.active_mods_signature(None), frozenset())
+            plugins = game / lp.BEPINEX_DIR / "plugins"
+            (plugins / "a.mod").mkdir(parents=True)
+            lp._write_mods_record(game, {"a.mod": {"sha256": "ABC"}, "b.mod": {"sha256": "def"}})
+            # b.mod is in the record but not active (moved to plugins.disabled)
+            self.assertEqual(lp.active_mods_signature(game), frozenset({("a.mod", "abc")}))
+
+
+class ModDetailsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.saved = lp.LOGOS_DIR, lp.MODS_CACHE_DIR
+        lp.LOGOS_DIR, lp.MODS_CACHE_DIR = self.dir / "logos", self.dir / "cache"
+
+    def tearDown(self):
+        lp.LOGOS_DIR, lp.MODS_CACHE_DIR = self.saved
+        self.tmp.cleanup()
+
+    def entry(self, **extra):
+        return dict({"guid": "a.mod", "name": "A", "version": "1.0.0", "file": "A.dll",
+                     "url": "https://example.org/A.dll", "sha256": "0" * 64}, **extra)
+
+    def test_description_and_logo_validation(self):
+        lp.validate_mods_list({"mods": [self.entry(description="Hi", logo="https://example.org/a.png")]})
+        for bad in ({"logo": "file:///etc/passwd"}, {"logo": 5}, {"description": "x" * 2001}):
+            with self.assertRaises(ValueError):
+                lp.validate_mods_list({"mods": [self.entry(**bad)]})
+
+    def test_fetch_mod_logo(self):
+        png = self.dir / "a.png"
+        rows = [bytes((200, 30, 30, 255)) * 128 for _ in range(128)]
+        png.write_bytes(lp._png_from_rgba(128, 128, rows))
+        text = self.dir / "a.txt"
+        text.write_bytes(b"<html>not an image</html>")
+        real = lp.urllib.request.urlopen
+        lp.urllib.request.urlopen = lambda req, timeout: open(
+            {"https://e.org/a.png": png, "https://e.org/a.txt": text}[req.full_url], "rb")
+        try:
+            path = lp.fetch_mod_logo("https://e.org/a.png")
+            width, height, rgba = lp._png_to_rgba(path.read_bytes())   # cached already shrunk
+            self.assertEqual((width, height, bytes(rgba[:4])), (lp.LOGO_SIZE, lp.LOGO_SIZE, bytes((200, 30, 30, 255))))
+            self.assertEqual(lp.fetch_mod_logo("https://e.org/a.png"), path)  # cached
+            with self.assertRaises(ValueError):
+                lp.fetch_mod_logo("https://e.org/a.txt")
+            with self.assertRaises(ValueError):
+                lp.fetch_mod_logo("file:///etc/passwd")
+        finally:
+            lp.urllib.request.urlopen = real
+
+    def test_config_and_folder(self):
+        game = self.dir / "game"
+        self.assertEqual(lp.mod_config_file(game, "a.mod"), game / "BepInEx/config/a.mod.cfg")
+        self.assertIsNone(lp.mod_folder(game, "a.mod"))
+        (lp.MODS_CACHE_DIR / "a.mod").mkdir(parents=True)
+        self.assertEqual(lp.mod_folder(game, "a.mod"), lp.MODS_CACHE_DIR / "a.mod")
+        (game / "BepInEx/plugins.disabled/a.mod").mkdir(parents=True)
+        self.assertEqual(lp.mod_folder(game, "a.mod"), game / "BepInEx/plugins.disabled/a.mod")
+        (game / "BepInEx/plugins/a.mod").mkdir(parents=True)
+        self.assertEqual(lp.mod_folder(game, "a.mod"), game / "BepInEx/plugins/a.mod")
+
+
+class DependenciesTest(unittest.TestCase):
+    def test_read_plugin_dependencies(self):
+        # tests/fixtures/DepsTest.dll is DepsTest.cs built against BepInEx 5.4.23
+        dll = Path(__file__).parent / "fixtures" / "DepsTest.dll"
+        self.assertEqual(lp.read_plugin_dependencies(dll),
+                         [("libre.support", "1.1.0", True), ("hard.mod", None, True), ("soft.mod", None, False)])
+
+    def test_description(self):
+        fixtures = Path(__file__).parent / "fixtures"
+        dll = fixtures / "DepsTest.dll"
+        self.assertEqual(lp.read_assembly_description(dll), "A test plugin with every kind of dependency — café.")
+        listed = {"guid": "t.deps", "description": "From the list"}
+        self.assertEqual(lp.mod_description(listed, dll), "A test plugin with every kind of dependency — café.")
+        self.assertEqual(lp.mod_description(listed, fixtures / "missing.dll"), "From the list")
+        self.assertEqual(lp.mod_description({"guid": "x"}), "")
+
+    def test_logo_link(self):
+        dll = Path(__file__).parent / "fixtures" / "DepsTest.dll"
+        self.assertEqual(lp.read_assembly_metadata(dll, "Logo"), "https://example.org/deps-test.png")
+        self.assertIsNone(lp.read_assembly_metadata(dll, "Other"))
+        listed = {"guid": "t.deps", "logo": "https://example.org/listed.png"}
+        self.assertEqual(lp.mod_logo(listed, dll), "https://example.org/deps-test.png")
+        self.assertEqual(lp.mod_logo(listed, dll.with_name("missing.dll")), "https://example.org/listed.png")
+        self.assertIsNone(lp.mod_logo({"guid": "x", "logo": "file:///etc/passwd"}))
+
+    def test_not_an_assembly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            junk = Path(tmp) / "junk.dll"
+            for data in (b"", b"MZ" + b"\0" * 100, os.urandom(4096)):
+                junk.write_bytes(data)
+                self.assertEqual(lp.read_plugin_dependencies(junk), [])
+            self.assertEqual(lp.read_plugin_dependencies(Path(tmp) / "missing.dll"), [])
+
+
+class LogoTest(unittest.TestCase):
+    def png(self, width, height, pixel):
+        return lp._png_from_rgba(width, height, [bytes(pixel) * width for _ in range(height)])
+
+    def test_shrink_keeps_shape_and_color(self):
+        w, h, rgba = lp._png_to_rgba(lp.logo_png(self.png(300, 150, (10, 200, 30, 255)), 64))
+        self.assertEqual((w, h), (64, 32))
+        self.assertEqual(bytes(rgba[:4]), bytes((10, 200, 30, 255)))
+
+    def test_small_logo_unchanged(self):
+        w, h, _ = lp._png_to_rgba(lp.logo_png(self.png(40, 20, (1, 2, 3, 255)), 64))
+        self.assertEqual((w, h), (40, 20))
+
+    def test_transparent_edges_stay_clean(self):
+        # left half transparent black, right half opaque white: averaged pixels on the
+        # border must stay white (half transparent), not turn gray
+        rows = [bytes((0, 0, 0, 0)) * 2 + bytes((255, 255, 255, 255)) * 2 for _ in range(4)]
+        w, h, rgba = lp._png_to_rgba(lp.logo_png(lp._png_from_rgba(4, 4, rows), 1))
+        self.assertEqual(bytes(rgba), bytes((255, 255, 255, 127)))
+
+    def test_broken_or_huge(self):
+        for data in (b"\x89PNG\r\n\x1a\n", b"\x89PNG\r\n\x1a\n" + b"\0" * 40, b"GIF89a"):
+            with self.assertRaises(ValueError):
+                lp.logo_png(data, 64)
+        with self.assertRaises(ValueError):
+            lp.logo_png(self.png(lp.PNG_MAX_SIDE + 1, 1, (0, 0, 0, 255)), 64)
 
 if __name__ == "__main__":
     unittest.main()

@@ -523,6 +523,132 @@ def _png_from_rgba(width, height, rgba_rows):
             + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
+PNG_MAX_SIDE = 1024   # bigger logos are refused (decoding is pure Python)
+
+
+def _png_to_rgba(data):
+    """(width, height, bytearray of 8-bit RGBA, top to bottom) from a PNG. Handles the usual
+    files (gray, RGB, palette, alpha; 8 or 16 bits; not interlaced). Raises ValueError."""
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("not a PNG")
+    pos, idat, palette, trns, header = 8, [], None, None, None
+    while pos + 8 <= len(data):
+        size, tag = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + size]
+        pos += 12 + size
+        if tag == b"IHDR":
+            header = struct.unpack(">IIBBBBB", body[:13])
+        elif tag == b"PLTE":
+            palette = body
+        elif tag == b"tRNS":
+            trns = body
+        elif tag == b"IDAT":
+            idat.append(body)
+        elif tag == b"IEND":
+            break
+    if not header:
+        raise ValueError("PNG without a header")
+    width, height, depth, color, _, _, interlace = header
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color)
+    if channels is None or interlace or depth not in (8, 16) or (color == 3 and depth != 8):
+        raise ValueError("unsupported PNG kind (use 8-bit, not interlaced)")
+    if not (0 < width <= PNG_MAX_SIDE and 0 < height <= PNG_MAX_SIDE):
+        raise ValueError(f"PNG larger than {PNG_MAX_SIDE}x{PNG_MAX_SIDE}")
+    bpp = channels * depth // 8
+    stride = width * bpp
+    raw = zlib.decompressobj().decompress(b"".join(idat), (stride + 1) * height)
+    if len(raw) < (stride + 1) * height:
+        raise ValueError("truncated PNG")
+    prev = bytearray(stride)
+    out = bytearray(width * height * 4)
+    for y in range(height):
+        kind = raw[y * (stride + 1)]
+        line = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        if kind == 1:
+            for i in range(bpp, stride):
+                line[i] = (line[i] + line[i - bpp]) & 0xFF
+        elif kind == 2:
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 0xFF
+        elif kind == 3:
+            for i in range(stride):
+                left = line[i - bpp] if i >= bpp else 0
+                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif kind == 4:
+            for i in range(stride):
+                a = line[i - bpp] if i >= bpp else 0
+                b, c = prev[i], (prev[i - bpp] if i >= bpp else 0)
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 0xFF
+        elif kind != 0:
+            raise ValueError("bad PNG filter")
+        prev = line
+        samples = line[::2] if depth == 16 else line   # 16-bit: keep the high byte
+        o = y * width * 4
+        for x in range(width):
+            px = samples[x * channels:(x + 1) * channels]
+            if color == 6:
+                r, g, b, a = px
+            elif color == 2:
+                (r, g, b), a = px, 255
+                if trns and len(trns) >= 6 and depth == 8 and (r, g, b) == (trns[1], trns[3], trns[5]):
+                    a = 0
+            elif color == 3:
+                i = px[0]
+                r, g, b = palette[i * 3:i * 3 + 3] if palette and i * 3 + 3 <= len(palette) else (0, 0, 0)
+                a = trns[i] if trns and i < len(trns) else 255
+            elif color == 4:
+                r = g = b = px[0]
+                a = px[1]
+            else:
+                r = g = b = px[0]
+                a = 0 if trns and len(trns) >= 2 and depth == 8 and px[0] == trns[1] else 255
+            out[o:o + 4] = bytes((r, g, b, a))
+            o += 4
+    return width, height, out
+
+
+def _shrink_rgba(width, height, rgba, box):
+    """Fits the image in a box x box square (keeping its shape) by averaging the pixels
+    each new pixel covers, weighted by alpha so transparent edges don't turn dark.
+    Images that already fit are returned as they are."""
+    scale = max(width, height) / box
+    if scale <= 1:
+        return width, height, rgba
+    nw, nh = max(1, round(width / scale)), max(1, round(height / scale))
+    out = bytearray(nw * nh * 4)
+    for ny in range(nh):
+        y0, y1 = ny * height // nh, max(ny * height // nh + 1, (ny + 1) * height // nh)
+        for nx in range(nw):
+            x0, x1 = nx * width // nw, max(nx * width // nw + 1, (nx + 1) * width // nw)
+            r = g = b = a = n = 0
+            for y in range(y0, y1):
+                o = (y * width + x0) * 4
+                for _ in range(x0, x1):
+                    pa = rgba[o + 3]
+                    r += rgba[o] * pa
+                    g += rgba[o + 1] * pa
+                    b += rgba[o + 2] * pa
+                    a += pa
+                    n += 1
+                    o += 4
+            o = (ny * nw + nx) * 4
+            if a:
+                out[o:o + 4] = bytes((r // a, g // a, b // a, a // n))
+    return nw, nh, out
+
+
+def logo_png(data, box):
+    """A PNG of the logo fitted in box x box, smoothly shrunk. Raises ValueError."""
+    try:
+        width, height, rgba = _png_to_rgba(data)
+    except (struct.error, zlib.error, IndexError, TypeError) as e:
+        raise ValueError(f"broken PNG ({e})") from e
+    w, h, small = _shrink_rgba(width, height, rgba, box)
+    return _png_from_rgba(w, h, [bytes(small[y * w * 4:(y + 1) * w * 4]) for y in range(h)])
+
+
 def _exe_icon_png(path):
     """Largest icon in a Windows .exe as PNG bytes (32-bit DIB or embedded PNG)."""
     d = Path(path).read_bytes()
@@ -766,6 +892,13 @@ MODS_CATALOG_URL = os.environ.get(
     "LIBRETCG_MODS_CATALOG",
     "https://raw.githubusercontent.com/LibreSoldier/libre-tcg-mods/main/catalog.json")
 MOD_META = "mod.json"                         # metadata stored next to each cached mod file
+# A mod's list entry may have "description" (text) and "logo" (http(s) URL of a PNG, best
+# square 256x256, at most LOGO_LIMIT bytes; smoothly shrunk to LOGO_SIZE next to the mod's
+# name). Logos are only fetched when the mod's details are opened, and kept in LOGOS_DIR.
+LOGOS_DIR = CONFIG_DIR / "logos"
+LOGO_LIMIT = 1024 * 1024
+LOGO_SIZE = 64
+DESCRIPTION_LIMIT = 2000
 DOWNLOAD_LIMIT = 64 * 1024 * 1024
 DOWNLOAD_TIMEOUT = 30
 # Without this the game drops BepInEx's manager object and plugins never draw anything.
@@ -774,6 +907,90 @@ BEPINEX_CFG_LINE = "HideManagerGameObject = true"
 _GUID_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _FILE_RE = re.compile(r"^[A-Za-z0-9_.\- ]+\.dll$")
+
+
+def fetch_mod_logo(url):
+    """Path of the mod's logo at url, shrunk to LOGO_SIZE (PNG; a GIF is kept as it is),
+    downloaded once and cached. Raises OSError/ValueError. Only the image is kept;
+    nothing is run."""
+    path = LOGOS_DIR / (hashlib.sha256(url.encode("utf-8")).hexdigest()[:32])
+    if path.is_file():
+        return path
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        raise ValueError("not an http(s) URL")
+    req = urllib.request.Request(url, headers={"User-Agent": f"LibreTCGLauncher/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as resp:
+        data = resp.read(LOGO_LIMIT + 1)
+    if len(data) > LOGO_LIMIT:
+        raise ValueError(f"logo larger than {LOGO_LIMIT // 1024} KB")
+    if not (data.startswith(b"\x89PNG\r\n\x1a\n") or data[:6] in (b"GIF87a", b"GIF89a")):
+        raise ValueError("logo is not a PNG or GIF")
+    if data.startswith(b"\x89PNG"):
+        data = logo_png(data, LOGO_SIZE)
+    LOGOS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".part")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+    return path
+
+
+def mod_config_file(game_dir, guid):
+    """BepInEx keeps each mod's settings in BepInEx/config/<guid>.cfg."""
+    return Path(game_dir) / BEPINEX_DIR / "config" / f"{guid}.cfg"
+
+
+def mod_folder(game_dir, guid):
+    """Where the mod is: its folder in the game (active or disabled), else the launcher's
+    download cache, else None."""
+    candidates = []
+    if game_dir:
+        candidates += [Path(game_dir) / BEPINEX_DIR / "plugins" / guid,
+                       Path(game_dir) / BEPINEX_DIR / DISABLED_DIR / guid]
+    candidates.append(MODS_CACHE_DIR / guid)
+    return next((p for p in candidates if p.is_dir()), None)
+
+
+def open_in_system(path, text_editor=False):
+    """Opens a folder in the file manager, or a file in the system's text editor."""
+    path = str(path)
+    if IS_WINDOWS:
+        if text_editor:
+            subprocess.Popen(["notepad.exe", path])
+        else:
+            os.startfile(path)  # noqa: S606 - a local folder the launcher manages
+    elif IS_MAC:
+        subprocess.Popen(["open", "-t", path] if text_editor else ["open", path])
+    else:
+        subprocess.Popen(["xdg-open", path], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def _draw_icon(kind, size=16):
+    """Small toolbar icons drawn in code (no image files, no emoji fonts)."""
+    import math
+    img = tk.PhotoImage(width=size, height=size)
+    c = (size - 1) / 2
+    for y in range(size):
+        row = []
+        for x in range(size):
+            color = None
+            if kind == "gear":
+                dx, dy = x - c, y - c
+                r, a = math.hypot(dx, dy), math.atan2(dy, dx)
+                outer = size * 0.47 if math.cos(8 * a) > 0.2 else size * 0.36
+                if size * 0.15 < r <= outer:
+                    color = "#5a5a5a"
+            elif kind == "folder":
+                if 2 <= y <= 3 and 1 <= x <= 6:
+                    color = "#b8901c"
+                elif 4 <= y <= size - 3 and 1 <= x <= size - 2:
+                    edge = y in (4, size - 3) or x in (1, size - 2)
+                    color = "#b8901c" if edge else "#e9c046"
+            row.append(color)
+        for x, color in enumerate(row):
+            if color:
+                img.put(color, (x, y))
+    return img
 
 
 def mods_game_dir(info):
@@ -813,8 +1030,12 @@ def validate_mods_list(data):
             raise ValueError(f"invalid download URL for {mod['guid']}")
         if not isinstance(mod.get("optional", False), bool):
             raise ValueError(f'"optional" must be true or false for {mod["guid"]}')
-        if not isinstance(mod.get("description", ""), str):
-            raise ValueError(f'"description" must be text for {mod["guid"]}')
+        if not isinstance(mod.get("description", ""), str) or len(mod.get("description", "")) > DESCRIPTION_LIMIT:
+            raise ValueError(f'"description" must be text (at most {DESCRIPTION_LIMIT} characters) '
+                             f'for {mod["guid"]}')
+        if "logo" in mod and not (isinstance(mod["logo"], str) and
+                                  urllib.parse.urlsplit(mod["logo"]).scheme in ("http", "https")):
+            raise ValueError(f'"logo" must be an http(s) URL for {mod["guid"]}')
     if len({m["guid"] for m in data["mods"]}) != len(data["mods"]):
         raise ValueError("the same mod is listed twice")
     return data
@@ -974,6 +1195,24 @@ def _write_mods_record(game_dir, record):
     path.write_text(json.dumps(record, indent=2, sort_keys=True), encoding="utf-8")
 
 
+def active_mods_signature(game_dir):
+    """The launcher-managed mods active in the game folder: frozenset of (guid, sha256).
+    Two game windows share this folder, so a second window is only allowed while it
+    still matches what the first one loaded."""
+    if game_dir is None:
+        return frozenset()
+    plugins = Path(game_dir) / BEPINEX_DIR / "plugins"
+    return frozenset((guid, str(entry.get("sha256", "")).lower())
+                     for guid, entry in read_mods_record(game_dir).items()
+                     if isinstance(entry, dict) and (plugins / guid).is_dir())
+
+
+def same_server(a, b):
+    """Whether two server entries point to the same server (hostname and versionURL)."""
+    return (a.get("hostname", "").lower() == b.get("hostname", "").lower()
+            and server_key(a) == server_key(b))
+
+
 def read_plugin_info(path):
     """(guid, name, version) declared by a BepInEx plugin DLL's [BepInPlugin(guid, name, version)]
     attribute, or None. Reads the attribute's serialized arguments (prolog 01 00, then three
@@ -1005,7 +1244,7 @@ def mod_cache_path(mod):
     return MODS_CACHE_DIR / mod["guid"] / mod["sha256"].lower()[:16] / mod["file"]
 
 
-_META_KEYS = ("guid", "name", "version", "file", "url", "sha256", "description")
+_META_KEYS = ("guid", "name", "version", "file", "url", "sha256", "description", "logo")
 
 
 def is_cached(mod):
@@ -1029,6 +1268,228 @@ def cache_mod(mod, source_file=None):
     meta["sha256"] = meta["sha256"].lower()
     (path.parent / MOD_META).write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return path
+
+
+_ATTRIBUTE_CACHE = {}  # (path, size, mtime) -> attributes
+
+
+def _dll_attributes(path):
+    """Custom attributes of a .NET DLL (see _custom_attributes), cached; [] when the file
+    is missing or isn't a .NET assembly. Read from the metadata: nothing is loaded or run."""
+    try:
+        st = Path(path).stat()
+        key = (str(path), st.st_size, st.st_mtime_ns)
+        if key not in _ATTRIBUTE_CACHE:
+            _ATTRIBUTE_CACHE[key] = _custom_attributes(Path(path).read_bytes())
+        return _ATTRIBUTE_CACHE[key]
+    except (OSError, struct.error, IndexError, KeyError, ValueError, UnicodeDecodeError):
+        return []
+
+
+def _ser_string(b, o):
+    """A string in a custom attribute's value blob, and the offset after it."""
+    if b[o] == 0xFF:
+        return None, o + 1
+    n, o = _compressed(b, o)
+    return b[o:o + n].decode("utf-8"), o + n
+
+
+def _compressed(b, o):
+    if b[o] & 0x80 == 0:
+        return b[o], o + 1
+    if b[o] & 0xC0 == 0x80:
+        return ((b[o] & 0x3F) << 8) | b[o + 1], o + 2
+    return ((b[o] & 0x1F) << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3], o + 4
+
+
+def read_plugin_dependencies(path):
+    """[(guid, minimum version or None, hard)] from a BepInEx plugin DLL's
+    [BepInDependency] attributes. [] for a file that isn't a .NET assembly or has none."""
+    found = []
+    for name, _assembly, params, value in _dll_attributes(path):
+        if name != "BepInDependency" or value[:2] != b"\x01\x00":
+            continue
+        try:
+            guid, q = _ser_string(value, 2)
+            if not guid:
+                continue
+            if len(params) >= 2 and params[1] == 0x0E:      # (string guid, string minimumVersion)
+                version, _ = _ser_string(value, q)
+                found.append((guid, version or None, True))
+            else:                                           # (string guid, DependencyFlags flags = Hard)
+                flags = struct.unpack_from("<i", value, q)[0] if len(params) >= 2 else 1
+                found.append((guid, None, bool(flags & 1)))
+        except (struct.error, IndexError, UnicodeDecodeError):
+            continue
+    return found
+
+
+def read_assembly_description(path):
+    """The DLL's [assembly: AssemblyDescription("...")] (the <Description> of its .csproj),
+    or None."""
+    for name, assembly, _params, value in _dll_attributes(path):
+        if name == "AssemblyDescriptionAttribute" and assembly and value[:2] == b"\x01\x00":
+            try:
+                text, _ = _ser_string(value, 2)
+            except (IndexError, UnicodeDecodeError):
+                continue
+            text = (text or "").strip()
+            return text[:DESCRIPTION_LIMIT] or None
+    return None
+
+
+def read_assembly_metadata(path, key):
+    """The value of the DLL's [assembly: AssemblyMetadata(key, value)] (an
+    <AssemblyMetadata Include="key" Value="..."/> item in its .csproj), or None."""
+    for name, assembly, _params, value in _dll_attributes(path):
+        if name == "AssemblyMetadataAttribute" and assembly and value[:2] == b"\x01\x00":
+            try:
+                k, q = _ser_string(value, 2)
+                if k == key:
+                    return _ser_string(value, q)[0]
+            except (IndexError, UnicodeDecodeError):
+                continue
+    return None
+
+
+def _custom_attributes(data):
+    """[(attribute type name, on the assembly?, ctor parameter element types, value blob)]
+    for every custom attribute whose type is referenced from another assembly (TypeRef),
+    such as BepInDependency or AssemblyDescriptionAttribute. ECMA-335 II.22-24."""
+    u16 = lambda o: struct.unpack_from("<H", data, o)[0]
+    u32 = lambda o: struct.unpack_from("<I", data, o)[0]
+    pe = u32(0x3C)
+    if data[pe:pe + 4] != b"PE\0\0":
+        return []
+    sections, opt_size = u16(pe + 6), u16(pe + 20)
+    opt = pe + 24
+    dirs = opt + (96 if u16(opt) == 0x10B else 112)
+    cli_rva = u32(dirs + 14 * 8)
+    if not cli_rva:
+        return []
+    table = opt + opt_size
+    spans = [(u32(table + i * 40 + 12), u32(table + i * 40 + 8), u32(table + i * 40 + 20))
+             for i in range(sections)]   # (rva, virtual size, raw offset)
+
+    def offset(rva):
+        for start, size, raw in spans:
+            if start <= rva < start + size:
+                return rva - start + raw
+        raise ValueError("bad RVA")
+
+    root = offset(u32(offset(cli_rva) + 8))
+    if u32(root) != 0x424A5342:  # "BSJB"
+        return []
+    pos = root + 16 + u32(root + 12)
+    streams = {}
+    for _ in range(u16(pos + 2)):
+        pos += 4
+        start, size = u32(pos), u32(pos + 4)
+        end = data.index(b"\0", pos + 8)
+        streams[data[pos + 8:end].decode("ascii")] = (root + start, size)
+        pos = pos + 8 + ((end - (pos + 8)) // 4 + 1) * 4 - 4
+    tables, _ = streams["#~"]
+    strings, _ = streams["#Strings"]
+    blobs, _ = streams["#Blob"]
+    heap = data[tables + 6]
+    str_size, guid_size, blob_size = (4 if heap & 1 else 2), (4 if heap & 2 else 2), (4 if heap & 4 else 2)
+    valid = struct.unpack_from("<Q", data, tables + 8)[0]
+    rows, p = {}, tables + 24
+    for t in range(64):
+        if valid >> t & 1:
+            rows[t] = u32(p)
+            p += 4
+    count = lambda t: rows.get(t, 0)
+
+    def coded(tags, bits):
+        return 2 if max(count(t) for t in tags) < (1 << (16 - bits)) else 4
+
+    def idx(t):
+        return 2 if count(t) < 0x10000 else 4
+
+    S, G, B = str_size, guid_size, blob_size
+    resolution = coded([0, 26, 35, 1], 2)
+    typedef_or_ref = coded([2, 1, 27], 2)
+    member_parent = coded([2, 1, 26, 6, 27], 3)
+    has_constant = coded([4, 8, 23], 2)
+    has_attribute = coded(list(range(0, 0x2C)), 5)
+    attribute_type = coded([6, 10], 3)
+    sizes = {0: 2 + S + 3 * G, 1: resolution + 2 * S, 2: 4 + 2 * S + typedef_or_ref + idx(4) + idx(6),
+             3: idx(4), 4: 2 + S + B, 5: idx(6), 6: 4 + 2 + 2 + S + B + idx(8), 7: idx(8),
+             8: 2 + 2 + S, 9: idx(2) + typedef_or_ref, 10: member_parent + S + B,
+             11: 2 + has_constant + B, 12: has_attribute + attribute_type + B}
+    start = {}
+    for t in range(13):
+        start[t] = p
+        p += sizes[t] * count(t)
+
+    def read(o, size):
+        return u16(o) if size == 2 else u32(o)
+
+    def string(i):
+        return data[strings + i:data.index(b"\0", strings + i)].decode("utf-8")
+
+    def blob(i):
+        o = blobs + i
+        b = data[o]
+        if b & 0x80 == 0:
+            n, o = b, o + 1
+        elif b & 0xC0 == 0x80:
+            n, o = ((b & 0x3F) << 8) | data[o + 1], o + 2
+        else:
+            n, o = ((b & 0x1F) << 24) | (data[o + 1] << 16) | (data[o + 2] << 8) | data[o + 3], o + 4
+        return data[o:o + n]
+
+    found = []
+    for r in range(count(12)):
+        o = start[12] + r * sizes[12]
+        parent = read(o, has_attribute)
+        ctor = read(o + has_attribute, attribute_type)
+        if ctor & 7 != 3:  # MemberRef
+            continue
+        m = start[10] + ((ctor >> 3) - 1) * sizes[10]
+        cls = read(m, member_parent)
+        if cls & 7 != 1:  # TypeRef
+            continue
+        tref = start[1] + ((cls >> 3) - 1) * sizes[1]
+        sig = blob(read(m + member_parent + S, B))
+        params = sig[3:3 + sig[1]] if len(sig) >= 3 else b""
+        found.append((string(read(tref + resolution, S)), parent & 0x1F == 14, params,
+                      blob(read(o + has_attribute + attribute_type, B))))
+    return found
+
+
+def mod_description(mod, dll=None):
+    """The mod's description: its DLL's own (AssemblyDescription) whenever the file is
+    here, else the one in the server's list or the catalog ("Installed from <path>" for
+    a local file), else ""."""
+    if dll is None and all(k in mod for k in ("guid", "sha256", "file")):
+        try:
+            dll = mod_cache_path(mod)
+        except (KeyError, AttributeError):
+            dll = None
+    text = read_assembly_description(dll) if dll else None
+    return text or mod.get("description") or ""
+
+
+def mod_logo(mod, dll=None):
+    """Link of the mod's logo: the DLL's own (AssemblyMetadata "Logo") whenever the file is
+    here, else the server's list or the catalog ("logo"), else None. Only http(s) links."""
+    if dll is None and all(k in mod for k in ("guid", "sha256", "file")):
+        dll = mod_cache_path(mod)
+    for url in (read_assembly_metadata(dll, "Logo") if dll else None, mod.get("logo")):
+        if isinstance(url, str) and urllib.parse.urlsplit(url).scheme in ("http", "https"):
+            return url
+    return None
+
+
+def mod_dll(game_dir, guid, meta=None):
+    """A copy of the mod's DLL to read: the launcher's download (meta = its mod.json),
+    else the one in the game's plugins folder. None when there is none."""
+    if meta and mod_cache_path(meta).is_file():
+        return mod_cache_path(meta)
+    folder = mod_folder(game_dir, guid)
+    return next(iter(sorted(folder.glob("*.dll"))), None) if folder else None
 
 
 def mod_inventory():
@@ -1144,25 +1605,43 @@ def remember_server_list(server, mods_list):
         prefs.save()
 
 
-def mod_origins(guid, servers, prefs, inventory):
-    """For Show All: (origin, right version) of a mod across the saved servers.
-    origin = the one server that requires it, "Multiple", "<name> (optional)" when only
-    optional, or "-" when no server lists it. right = "Yes" if the launcher has the exact
-    version every listing server asks for, "No" otherwise, "-" when no server lists it."""
-    required, optional, hashes = [], [], set()
+SERVER_REQUIRED = "Server (Required)"
+SERVER_SUPPORTED = "Server (Supported)"
+
+
+def mod_server_uses(guid, servers, prefs):
+    """Which saved servers list a mod (from their last known lists): [{"server", "required",
+    "version", "sha256", "on"}], requiring servers first. "on" = the player turned an
+    optional one on for that server (always True when required)."""
+    uses = []
     for server in servers:
-        for entry in prefs.known.get(server_key(server), []):
+        key = server_key(server)
+        for entry in prefs.known.get(key, []):
             if entry["guid"] == guid:
-                (optional if entry.get("optional") else required).append(server["name"])
-                hashes.add(entry["sha256"])
-    names = required or optional
-    if not names:
-        return "-", "-"
-    origin = names[0] if len(set(names)) == 1 else "Multiple"
-    if not required:
-        origin += " (optional)"
+                required = not entry.get("optional")
+                uses.append({"server": server["name"], "required": required,
+                             "version": entry.get("version", "?"), "sha256": entry.get("sha256", ""),
+                             "on": required or prefs.optional_on(key, guid)})
+                break
+    uses.sort(key=lambda u: not u["required"])
+    return uses
+
+
+def mod_origins(guid, servers, prefs, inventory):
+    """For Show All: (type, origin, right version) of a mod across the saved servers.
+    type = "Server (Required)" when any server requires it, "Server (Supported)" when servers
+    only support it (optional), "Server" when no saved server lists it.
+    origin = the one server that lists it, "Multiple" (details in the mod menu), or "-".
+    right = "Yes" if the launcher has the exact version every listing server asks for,
+    "No" otherwise, "-" when no server lists it."""
+    uses = mod_server_uses(guid, servers, prefs)
+    if not uses:
+        return "Server", "-", "-"
+    kind = SERVER_REQUIRED if any(u["required"] for u in uses) else SERVER_SUPPORTED
+    origin = uses[0]["server"] if len(uses) == 1 else "Multiple"
     have = {v.get("sha256", "").lower() for v in inventory.get(guid, [])}
-    return origin, "Yes" if hashes <= have else "No"
+    hashes = {u["sha256"].lower() for u in uses}
+    return kind, origin, "Yes" if hashes <= have else "No"
 
 
 def desired_mods(mods_list, key, prefs):
@@ -1319,7 +1798,8 @@ class LauncherApp:
         self.row_icons = {}       # (status, cc, bars, color) -> composite PhotoImage
         self.events = queue.Queue()
         self.windows = {}         # one window per kind (Settings, Paste Info, Add Mods, ...)
-        self.game_proc = None     # game started by this launcher; closed together with it
+        self.games = []           # [{"proc", "server", "mods"}] game windows started by this
+                                  # launcher (closed together with it); all on the same server
         self.editing = False
         self.auto_urls = ("", "")  # last auto-filled (versionURL, assetURL)
 
@@ -1698,8 +2178,7 @@ class LauncherApp:
 
     def _reap_game(self):
         """Collects the game process once it exits, so it doesn't linger as <defunct>."""
-        if self.game_proc is not None and not game_running(self.game_proc):
-            self.game_proc = None
+        self.games = [g for g in self.games if game_running(g["proc"])]
         self.root.after(2000, self._reap_game)
 
     # ---------- validation ----------
@@ -1805,32 +2284,49 @@ class LauncherApp:
     def quit(self, ask=True):
         """Closing the launcher also closes the game it started, so no client is left
         running on a server/mod setup the launcher no longer shows."""
-        if game_running(self.game_proc):
+        if self._running_games():
             if ask and not messagebox.askyesno(
                     APP_NAME, "The game is still running.\n\nClosing the launcher also closes the game. "
                     "Close both?", icon="warning"):
                 return
-            self._status("Closing the game…")
-            self.root.update_idletasks()
-            stop_game(self.game_proc)
+            self._stop_games()
         self.root.destroy()
 
-    def connect(self):
-        if game_running(self.game_proc):
-            # Mods and cake.cfg can't change under a running game.
-            if not messagebox.askyesno(APP_NAME, "The game is already running.\n\nClose it and connect again?",
-                                       icon="warning"):
-                return
-            self._status("Closing the game…")
-            self.root.update_idletasks()
-            stop_game(self.game_proc)
+    def _running_games(self):
+        self.games = [g for g in self.games if game_running(g["proc"])]
+        return self.games
+
+    def _stop_games(self):
+        self._status("Closing the game…")
+        self.root.update_idletasks()
+        for game in self.games:
+            stop_game(game["proc"])
+        self.games = []
+
+    def _target_server(self):
+        """The selected saved server, or the one in the form (saved first if named)."""
         saved = self._current_saved()
         if saved and not self.editing:
-            target = saved
-        else:
-            target = self.save() if self.vars["name"].get().strip() else self._fields_server()
-            if not target:
+            return saved
+        return self.save() if self.vars["name"].get().strip() else self._fields_server()
+
+    def connect(self):
+        if self._running_games():
+            # Mods and cake.cfg can't change under a running game.
+            many = len(self.games) > 1
+            answer = choose(self.root, APP_NAME,
+                            ("The game is already running in {} windows.\n\nClose them and connect again?"
+                             .format(len(self.games))) if many else
+                            "The game is already running.\n\nClose it and connect again?",
+                            ["Yes", "No", "Open new game window"], default="No", cancel="No")
+            if answer == "Open new game window":
+                return self._open_new_window()
+            if answer != "Yes":
                 return
+            self._stop_games()
+        target = self._target_server()
+        if not target:
+            return
         self.btn_connect.configure(state="disabled")
         self._status(f"Checking {target['hostname']}…")
         fallback = self.fb_var.get()
@@ -1852,6 +2348,70 @@ class LauncherApp:
             self.events.put(("connect_done", target, st, chosen, results))
 
         threading.Thread(target=work, daemon=True).start()
+
+    # A second game window shares the game folder (mods, cake.cfg, cache) with the first,
+    # so it is only allowed on the same server with the same mods.
+    def _open_new_window(self):
+        target = self._target_server()
+        if not target:
+            return
+        running = self.games[0]
+        current = running["server"]
+        current_label = current.get("name") or current["hostname"]
+        if not same_server(target, current):
+            messagebox.showerror(APP_NAME, f"The game is running on '{current_label}'.\n\n"
+                                 "A new game window can only connect to the same server, because all "
+                                 "windows share the game's mods and settings. Close the game to connect "
+                                 "to another server.")
+            return
+        if choose(self.root, APP_NAME, "Do you wish to open a new game window connected to server "
+                  f"'{current_label}'?", ["Cancel", "Yes. I know what I'm doing."],
+                  default="Cancel", cancel="Cancel", icon="warning") != "Yes. I know what I'm doing.":
+            return
+        _, info = inspect_game(self.settings["game_path"], self.store.servers)
+        game_dir = mods_game_dir(info)
+        if game_dir is None:
+            return self._launch_new_window(current, info)
+        self.btn_connect.configure(state="disabled")
+        self._status("Checking the mods this server requires…")
+
+        def work():
+            try:
+                self.events.put(("new_window_checked", current, info, game_dir, fetch_client_mods(current), None))
+            except (OSError, ValueError) as e:
+                self.events.put(("new_window_checked", current, info, game_dir, None, e))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_new_window_check(self, server, info, game_dir, mods, error):
+        self.btn_connect.configure(state="normal")
+        if not self._running_games():  # closed meanwhile: a normal Connect is the way
+            self._status("The game was closed - use Connect.")
+            return
+        label = server.get("name") or server["hostname"]
+        if error is not None:
+            messagebox.showerror(APP_NAME, f"Could not read the mods required by '{label}':\n{error}"
+                                 "\n\nThe new game window was not opened.")
+            self._status("New game window cancelled.")
+            return
+        plan = plan_mod_sync(desired_mods(mods, server_key(server), ModPrefs()), game_dir)
+        if not plan_is_empty(plan) or active_mods_signature(game_dir) != self.games[0]["mods"]:
+            messagebox.showerror(APP_NAME, f"The mods for '{label}' changed since the game was started."
+                                 "\n\nA new game window needs the same mods as the open one. Close the "
+                                 "game and connect again to update them.")
+            self._status("New game window cancelled - the mods changed.")
+            return
+        self._launch_new_window(server, info)
+
+    def _launch_new_window(self, server, info):
+        label = server.get("name") or server["hostname"]
+        try:
+            how, proc = launch_game(info, self.settings)
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"The new game window could not be started:\n{e}")
+            return
+        self.games.append({"proc": proc, "server": server, "mods": self.games[0]["mods"]})
+        self._status(f"Opened game window {len(self.games)} on '{label}' ({how}).")
 
     def _finish_connect(self, target, target_status, chosen, results):
         self.btn_connect.configure(state="normal")
@@ -1960,11 +2520,13 @@ class LauncherApp:
             self._status(f"cake.cfg now points to '{label}'{note}. Backup: {backup.name}")
             return
         try:
-            how, self.game_proc = launch_game(info, self.settings)
+            how, proc = launch_game(info, self.settings)
         except OSError as e:
             messagebox.showerror(APP_NAME, f"cake.cfg points to '{label}', but the game could not be "
                                  f"started:\n{e}")
             return
+        self.games = [{"proc": proc, "server": dict(server),
+                       "mods": active_mods_signature(mods_game_dir(info))}]
         self._status(f"Connected to '{label}'{note} - starting the game ({how}).")
         if self.settings["close_after_launch"]:
             # The player asked for this: the game keeps running on its own.
@@ -2141,6 +2703,8 @@ class LauncherApp:
                     self._finish_connect(*event[1:])
                 elif event[0] == "mods_checked":
                     self._finish_mods_check(*event[1:])
+                elif event[0] == "new_window_checked":
+                    self._finish_new_window_check(*event[1:])
                 elif event[0] == "mods_ready":
                     self._finish_mods_sync(*event[1:])
                 elif event[0] == "mods_tab":
@@ -2156,8 +2720,8 @@ class LauncherApp:
 
 MOD_TYPE_HELP = ("Required: the server refuses players without it.   Optional: the server supports it, "
                  "but doesn't need it.   Client: added by you, used on every server (Disable to "
-                 "keep it without using it).   "
-                 "Changes reach the game on Connect.")
+                 "keep it without using it).   In Show All, \"Multiple\" or a double-click opens the "
+                 "mod's details.   Changes reach the game on Connect.")
 
 
 def _confirm_download(parent, mods):
@@ -2172,7 +2736,7 @@ def _confirm_download(parent, mods):
 class ModsTab:
     """Mods tab: one server's mods with their status, or every mod the launcher has."""
 
-    COLUMNS = (("type", "Type", 90), ("origin", "Origin (Server)", 140), ("wanted", "Server wants", 105),
+    COLUMNS = (("type", "Type", 125), ("origin", "Origin (Server)", 170), ("wanted", "Server wants", 105),
                ("installed", "Installed", 85), ("status", "Status", 105), ("source", "Source", 150))
     SERVER_VIEW = ("type", "wanted", "installed", "status", "source")  # no "origin" per server
 
@@ -2214,6 +2778,9 @@ class ModsTab:
         scroll.grid(row=0, column=1, sticky="ns")
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._update_buttons())
+        # Show All: clicking "Multiple" (or double-clicking any row) opens the mod menu.
+        self.tree.bind("<ButtonRelease-1>", self._on_click)
+        self.tree.bind("<Double-1>", self._on_double_click)
         self._set_view("server")
 
         self.detail = ttk.Label(f, text="", foreground="#444", wraplength=760, justify="left")
@@ -2351,9 +2918,9 @@ class ModsTab:
             newest = max(versions, key=lambda v: _version_key(v.get("version", "")))
             active = record.get(guid)
             client = guid in prefs.client
-            origin, right = mod_origins(guid, servers, prefs, inv)
+            server_type, origin, right = mod_origins(guid, servers, prefs, inv)
             row = {"mod": newest, "kind": "client" if client else "server",
-                   "type": "Client" if client else "Server", "origin": origin, "wanted": right,
+                   "type": "Client" if client else server_type, "origin": origin, "wanted": right,
                    "installed": ", ".join(sorted((v.get("version", "?") for v in versions), key=_version_key)),
                    "status": f"Active ({active.get('version')})" if active else "Installed",
                    "tag": "Active" if active else "Installed"}
@@ -2421,6 +2988,26 @@ class ModsTab:
         sel = self.tree.selection()
         return self.rows.get(sel[0]) if sel else None
 
+    def _on_click(self, event):
+        if self.mode != ("all",) or self.tree.identify_region(event.x, event.y) != "cell":
+            return
+        row = self.rows.get(self.tree.identify_row(event.y))
+        column = self.tree.identify_column(event.x)  # "#n" in display order
+        shown = list(self.tree["displaycolumns"])
+        index = int(column[1:]) - 1 if column.startswith("#") and column != "#0" else -1
+        if row and 0 <= index < len(shown) and shown[index] == "origin" and row.get("origin") == "Multiple":
+            self.open_mod_menu(row)
+
+    def _on_double_click(self, event):
+        row = self.rows.get(self.tree.identify_row(event.y))
+        if row and self.mode == ("all",) and row["kind"] in ("server", "client"):
+            self.open_mod_menu(row)
+            return "break"
+
+    def open_mod_menu(self, row):
+        guid = row["mod"]["guid"]
+        self.app.single_window(f"mod:{guid}", lambda: ModMenu(self, row).win)
+
     def _update_buttons(self):
         row = self._selected()
         can_install = bool(row and self.mode and self.mode[0] == "server" and row["kind"] != "manual"
@@ -2436,7 +3023,7 @@ class ModsTab:
                                   text="Enable" if client and row["status"] == "Disabled" else "Disable")
         if row:
             mod = row["mod"]
-            text = mod.get("description", "")
+            text = mod_description(mod)
             if mod.get("url") and mod["url"] != "file":
                 text = (text + "\n" if text else "") + mod["url"]
             self.detail.configure(text=text, foreground="#444")
@@ -2470,15 +3057,19 @@ class ModsTab:
 
     def remove_selected(self):
         row = self._selected()
-        if not row:
-            return
+        if row:
+            self.remove(row)
+
+    def remove(self, row, parent=None):
+        """Returns True when the mod was removed (or turned off)."""
         mod = row["mod"]
         if row["kind"] == "optional":
             prefs = ModPrefs()
             prefs.set_optional(server_key(self.server), mod["guid"], False)
             prefs.save()
             self.app._status(f"{mod['name']} turned off for this server (applied on Connect).")
-            return self.refresh()
+            self.refresh()
+            return True
         what = ("It is also removed from the game folder." if self._game_dir() else "")
         if row["kind"] == "server":
             what += "\nServers that require it will ask to download it again."
@@ -2486,8 +3077,9 @@ class ModsTab:
             what += ("\n\nThis server REQUIRES it: you can't log in without it. "
                      "Connect will ask to download it again.")
         if not messagebox.askyesno(APP_NAME, f"Remove {mod.get('name', mod['guid'])} from the launcher?\n{what}",
-                                   icon="warning" if row["kind"] == "required" else "question"):
-            return
+                                   icon="warning" if row["kind"] == "required" else "question",
+                                   parent=parent or self.app.root):
+            return False
         prefs = ModPrefs()
         prefs.client.pop(mod["guid"], None)
         prefs.set_client_on(mod["guid"], True)  # forget a "disabled" mark too
@@ -2498,13 +3090,16 @@ class ModsTab:
             messagebox.showerror(APP_NAME, f"Could not remove it:\n{e}")
         self.app._status(f"{mod.get('name', mod['guid'])} removed.")
         self.refresh()
+        return True
 
     def toggle_selected(self):
         """Client mods: Disable keeps the mod (no re-download) but leaves it out of the game
         on every server from the next Connect; Enable puts it back."""
         row = self._selected()
-        if not row or row["kind"] != "client":
-            return
+        if row and row["kind"] == "client":
+            self.toggle_client(row)
+
+    def toggle_client(self, row):
         mod = row["mod"]
         prefs = ModPrefs()
         on = not prefs.client_on(mod["guid"])
@@ -2542,6 +3137,261 @@ class ModsTab:
             self._update_buttons()
 
         self.frame.after(100, poll)
+
+
+class ModMenu:
+    """Show All: one mod's details (versions, which servers require or support it) with
+    Remove and Disable/Enable."""
+
+    def __init__(self, tab, row):
+        self.tab, self.app, self.row = tab, tab.app, row
+        self.guid = row["mod"]["guid"]
+        win = self.win = tk.Toplevel(self.app.root)
+        win.transient(self.app.root)
+        win.minsize(460, 0)
+        self.body = ttk.Frame(win, padding=12)
+        self.body.pack(fill="both", expand=True)
+        win.bind("<Escape>", lambda e: win.destroy())
+        self.build()
+
+    def _uses(self):
+        return mod_server_uses(self.guid, self.app.store.servers, ModPrefs())
+
+    def build(self):
+        for child in self.body.winfo_children():
+            child.destroy()
+        f, row, mod = self.body, self.row, self.row["mod"]
+        prefs, inv = ModPrefs(), mod_inventory()
+        client = row["kind"] == "client"
+        uses = self._uses()
+        self.win.title(f"{mod.get('name', self.guid)} - {APP_NAME}")
+        game_dir = self.game_dir = self.tab._game_dir()
+        head = ttk.Frame(f)
+        head.pack(fill="x")
+        # The logo (if any) sits left of the name, in a LOGO_SIZE square.
+        self.logo_label = ttk.Label(head)
+        if getattr(self, "photo", None) is not None:
+            self.logo_label.configure(image=self.photo)
+            self.logo_label.pack(side="left", padx=(0, 10))
+        else:
+            logo = mod_logo(mod, mod_dll(game_dir, self.guid, mod if "sha256" in mod else None))
+            if logo and not getattr(self, "logo_requested", False):
+                self.logo_requested = True
+                self._load_logo(logo)
+        ttk.Label(head, text=mod.get("name", self.guid), font=("TkDefaultFont", 11, "bold")).pack(side="left")
+        if not hasattr(self, "icons"):
+            self.icons = {k: _draw_icon(k) for k in ("gear", "folder")}
+        ttk.Button(head, image=self.icons["folder"], text="Folder", compound="left",
+                   command=self.open_folder).pack(side="right")
+        ttk.Button(head, image=self.icons["gear"], text="Settings", compound="left",
+                   command=self.open_config, state="normal" if game_dir else "disabled"
+                   ).pack(side="right", padx=(0, 6))
+        description = mod_description(mod, mod_dll(game_dir, self.guid, mod if "sha256" in mod else None))
+        if description:
+            ttk.Label(f, text=description, wraplength=520, justify="left").pack(anchor="w", pady=(6, 0))
+        active = read_mods_record(game_dir).get(self.guid) if game_dir else None
+        versions = sorted((v.get("version", "?") for v in inv.get(self.guid, [])), key=_version_key)
+        facts = [("ID", self.guid),
+                 ("Type", row["type"]),
+                 ("Downloaded", ", ".join(versions) or "-"),
+                 ("In the game", f"active ({active.get('version')})" if active else "not active")]
+        if client:
+            facts.append(("Use", "on every server" if prefs.client_on(self.guid) else "disabled"))
+        if mod.get("url") and mod["url"] != "file":
+            facts.append(("Source", mod["url"]))
+        grid = ttk.Frame(f)
+        grid.pack(fill="x", pady=(8, 0))
+        for i, (label, value) in enumerate(facts):
+            ttk.Label(grid, text=label + ":", foreground="#666").grid(row=i, column=0, sticky="nw", padx=(0, 8))
+            ttk.Label(grid, text=value, wraplength=420, justify="left").grid(row=i, column=1, sticky="w")
+
+        self._dependencies(f, inv, game_dir)
+
+        ttk.Label(f, text="Servers", font=("TkDefaultFont", 10, "bold")).pack(anchor="w", pady=(10, 2))
+        if uses:
+            have = {v.get("sha256", "").lower() for v in inv.get(self.guid, [])}
+            tree = ttk.Treeview(f, columns=("role", "wants", "ready"), show="tree headings",
+                                height=min(max(len(uses), 1), 8), selectmode="none")
+            tree.heading("#0", text="Server")
+            tree.column("#0", width=170)
+            for col, title, width in (("role", "Role", 150), ("wants", "Wants", 70), ("ready", "Downloaded", 90)):
+                tree.heading(col, text=title)
+                tree.column(col, width=width, anchor="w")
+            for use in uses:
+                role = "Required" if use["required"] else ("Supported (on)" if use["on"] else "Supported (off)")
+                tree.insert("", "end", text=use["server"],
+                            values=(role, use["version"], "Yes" if use["sha256"].lower() in have else "No"))
+            tree.pack(fill="x")
+        else:
+            ttk.Label(f, text="No saved server lists this mod.", foreground="#666").pack(anchor="w")
+
+        # Disable: client mods leave the game on every server; server mods are turned off on
+        # the servers that only support them (servers that require them can't do without).
+        supported = [u for u in uses if not u["required"]]
+        required = [u["server"] for u in uses if u["required"]]
+        if client:
+            on = prefs.client_on(self.guid)
+            toggle_text, can_toggle = ("Disable" if on else "Enable"), True
+            note = ""
+        elif supported:
+            any_on = any(u["on"] for u in supported)
+            toggle_text, can_toggle = ("Disable" if any_on else "Enable"), True
+            note = ("Disable turns it off on the servers that only support it." +
+                    (f" {', '.join(required)} require{'s' if len(required) == 1 else ''} it, so it stays "
+                     "there." if required else ""))
+        else:
+            toggle_text, can_toggle = "Disable", False
+            note = (f"Required by {', '.join(required)}: it can't be disabled there." if required else "")
+        if note:
+            ttk.Label(f, text=note, foreground="#666", wraplength=520, justify="left").pack(anchor="w", pady=(8, 0))
+        if required and not client:
+            ttk.Label(f, text="Changes apply on the next Connect.", foreground="#666").pack(anchor="w")
+
+        bar = ttk.Frame(f)
+        bar.pack(fill="x", pady=(12, 0))
+        ttk.Button(bar, text="Remove", command=self.remove).pack(side="left")
+        ttk.Button(bar, text=toggle_text, command=self.toggle,
+                   state="normal" if can_toggle else "disabled").pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="Close", command=self.win.destroy).pack(side="right")
+
+    def _dependencies(self, f, inv, game_dir):
+        """What the mod needs (its [BepInDependency] attributes, read from its DLL) and
+        which downloaded mods need it."""
+        record = read_mods_record(game_dir) if game_dir else {}
+        newest = {g: max(v, key=lambda m: _version_key(m.get("version", ""))) for g, v in inv.items()}
+
+        def name_of(guid):
+            meta = newest.get(guid) or record.get(guid)
+            return f"{meta['name']} ({guid})" if meta and meta.get("name") else guid
+
+        def state_of(guid, minimum):
+            active = record.get(guid)
+            if active:
+                ok = not minimum or _version_key(active.get("version", "")) >= _version_key(minimum)
+                return f"active ({active.get('version')})" + ("" if ok else " - too old")
+            if game_dir and (Path(game_dir) / BEPINEX_DIR / "plugins" / guid).is_dir():
+                return "in the game (added by hand)"
+            return "downloaded, not active" if guid in inv else "missing"
+
+        ttk.Label(f, text="Needs", font=("TkDefaultFont", 10, "bold")).pack(anchor="w", pady=(10, 2))
+        lines = [("BepInEx 5 (mod loader)", "installed by the launcher on Connect", False)]
+        dll = mod_dll(game_dir, self.guid, newest.get(self.guid))
+        deps = read_plugin_dependencies(dll) if dll else []
+        for guid, minimum, hard in deps:
+            what = name_of(guid) + (f" {minimum} or newer" if minimum else "")
+            if not hard:
+                what += " - optional"
+            lines.append((what, state_of(guid, minimum), hard))
+        grid = ttk.Frame(f)
+        grid.pack(fill="x")
+        for i, (what, state, hard) in enumerate(lines):
+            ttk.Label(grid, text="• " + what, wraplength=360, justify="left").grid(row=i, column=0, sticky="w")
+            problem = state == "missing" or state.endswith("too old")
+            color = "#c62828" if problem and hard else "#666"
+            ttk.Label(grid, text=state, foreground=color).grid(row=i, column=1, sticky="w", padx=(12, 0))
+        if dll is None:
+            ttk.Label(f, text="The mod's file isn't here, so its other needs are unknown.",
+                      foreground="#666").pack(anchor="w")
+
+        users = []
+        for guid, meta in newest.items():
+            if guid == self.guid:
+                continue
+            other = mod_dll(game_dir, guid, meta)
+            if other and any(d[0] == self.guid for d in read_plugin_dependencies(other)):
+                users.append(name_of(guid))
+        if users:
+            ttk.Label(f, text="Needed by: " + ", ".join(sorted(users)), foreground="#444",
+                      wraplength=520, justify="left").pack(anchor="w", pady=(4, 0))
+
+    def remove(self):
+        if self.tab.remove(self.row, parent=self.win):
+            self.win.destroy()
+
+    # The logo is downloaded in the background (only now that the details are open).
+    def _load_logo(self, url):
+        result = {}
+
+        def work():
+            try:
+                result["path"] = fetch_mod_logo(url)
+            except (OSError, ValueError) as e:
+                result["error"] = e
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+
+        def poll():
+            if thread.is_alive():
+                return self.win.after(100, poll)
+            if not self.win.winfo_exists() or "path" not in result:
+                return
+            try:
+                photo = tk.PhotoImage(file=str(result["path"]))
+            except tk.TclError:
+                return
+            factor = max(1, -(-photo.width() // LOGO_SIZE), -(-photo.height() // LOGO_SIZE))
+            self.photo = photo.subsample(factor) if factor > 1 else photo
+            if self.logo_label.winfo_exists():
+                self.logo_label.configure(image=self.photo)
+                first = self.logo_label.master.pack_slaves()
+                self.logo_label.pack(side="left", padx=(0, 10), before=first[0] if first else None)
+
+        self.win.after(100, poll)
+
+    def open_config(self):
+        name = self.row["mod"].get("name", self.guid)
+        path = mod_config_file(self.game_dir, self.guid)
+        if not path.is_file():
+            answer = choose(self.win, APP_NAME,
+                            f"{name} has no settings file yet.\n\nMods usually create it the first time "
+                            "the game runs with them, and some mods have no settings at all.\n\n"
+                            f"Create an empty one?\n{path}",
+                            ["Create empty file", "Cancel"], default="Cancel", cancel="Cancel",
+                            icon="information")
+            if answer != "Create empty file":
+                return
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            except OSError as e:
+                messagebox.showerror(APP_NAME, f"Could not create the settings file:\n{e}", parent=self.win)
+                return
+        try:
+            open_in_system(path, text_editor=True)
+            self.app._status(f"Opened {path.name} - changes apply the next time the game starts.")
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"Could not open {path}:\n{e}", parent=self.win)
+
+    def open_folder(self):
+        folder = mod_folder(self.game_dir, self.guid)
+        if folder is None:
+            messagebox.showinfo(APP_NAME, "This mod isn't in the game or in the launcher's downloads.",
+                                parent=self.win)
+            return
+        try:
+            open_in_system(folder)
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"Could not open {folder}:\n{e}", parent=self.win)
+
+    def toggle(self):
+        if self.row["kind"] == "client":
+            self.tab.toggle_client(self.row)
+        else:
+            supported = [u for u in self._uses() if not u["required"]]
+            turn_on = not any(u["on"] for u in supported)
+            prefs = ModPrefs()
+            for use in supported:
+                server = self.app.store.find(use["server"])
+                if server:
+                    prefs.set_optional(server_key(server), self.guid, turn_on)
+                    prefs.mark_offered(server_key(server), [self.guid])
+            prefs.save()
+            name = self.row["mod"].get("name", self.guid)
+            self.app._status(f"{name} {'enabled' if turn_on else 'disabled'} on "
+                             f"{', '.join(u['server'] for u in supported)} (applied on Connect).")
+            self.tab.refresh()
+        self.build()
 
 
 class AddModsWindow:
@@ -2630,7 +3480,7 @@ class AddModsWindow:
         mod = self._selected()
         added = bool(mod) and mod["guid"] in ModPrefs().client and is_cached(mod)
         self.btn_add.configure(state="normal" if mod and not added else "disabled")
-        self.detail.configure(text=(mod.get("description") or "") + (f"\n{mod['url']}" if mod else ""))
+        self.detail.configure(text=(mod_description(mod) if mod else "") + (f"\n{mod['url']}" if mod else ""))
 
     def _add(self, mod, source_file=None):
         prefs = ModPrefs()
@@ -2699,6 +3549,44 @@ class AddModsWindow:
         self._add(mod)
 
 
+def choose(parent, title, message, buttons, default=None, cancel=None, icon="question"):
+    """A message box with any buttons (left to right); returns the clicked button's text,
+    or `cancel` when the window is closed or Escape is pressed."""
+    win = tk.Toplevel(parent)
+    win.title(title)
+    win.transient(parent)
+    win.resizable(False, False)
+    result = [cancel]
+    frame = ttk.Frame(win, padding=14)
+    frame.pack(fill="both", expand=True)
+    body = ttk.Frame(frame)
+    body.pack(fill="x")
+    ttk.Label(body, image=f"::tk::icons::{icon}").pack(side="left", anchor="n", padx=(0, 12))
+    ttk.Label(body, text=message, wraplength=420, justify="left").pack(side="left", anchor="w")
+    row = ttk.Frame(frame)
+    row.pack(fill="x", pady=(14, 0))
+
+    def pick(text):
+        result[0] = text
+        win.destroy()
+
+    for text in reversed(buttons):
+        b = ttk.Button(row, text=text, command=lambda t=text: pick(t))
+        b.pack(side="right", padx=(6, 0))
+        if text == default:
+            b.focus_set()
+            win.bind("<Return>", lambda e, t=text: pick(t))
+    win.bind("<Escape>", lambda e: pick(cancel))
+    win.protocol("WM_DELETE_WINDOW", lambda: pick(cancel))
+    win.update_idletasks()
+    x = parent.winfo_rootx() + (parent.winfo_width() - win.winfo_reqwidth()) // 2
+    y = parent.winfo_rooty() + (parent.winfo_height() - win.winfo_reqheight()) // 3
+    win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+    win.grab_set()
+    win.wait_window()
+    return result[0]
+
+
 class ModsDialog:
     """Asks before anything is downloaded: what, which version and from where."""
 
@@ -2720,7 +3608,13 @@ class ModsDialog:
         for mod, old in self.plan["install"]:
             if mod["guid"] not in downloads:
                 continue
-            what = f"{mod['name']} {mod['version']}" + (f" (update from {old})" if old else "")
+            if not old:
+                change = ""
+            elif old == mod["version"]:  # same version number, but the server lists another file
+                change = " (the server has a different file for this version)"
+            else:
+                change = f" (update from {old})"
+            what = f"{mod['name']} {mod['version']}{change}"
             rows.append((what, mod["url"]))
         return rows
 
@@ -2748,8 +3642,8 @@ class ModsDialog:
             for mod in self.offers:
                 var = self.offer_vars[mod["guid"]] = tk.BooleanVar(value=False)
                 text = f"{mod['name']} {mod['version']} - from {self._host(mod['url'])}"
-                if mod.get("description"):
-                    text += f"\n    {mod['description']}"
+                if mod_description(mod):
+                    text += f"\n    {mod_description(mod)}"
                 ttk.Checkbutton(frame, text=text, variable=var).pack(anchor="w")
             ttk.Label(frame, foreground="#666", text="You can change this later in the Mods tab."
                       ).pack(anchor="w", pady=(2, 6))
@@ -3075,6 +3969,12 @@ class SettingsDialog:
 
 def main():
     root = tk.Tk(className="ptcgo-launcher")  # WM_CLASS "Ptcgo-launcher" (matches the .desktop entry)
+    # The launcher is in English: Tk's own dialogs (Yes/No, OK/Cancel) would otherwise
+    # follow the system language.
+    try:
+        root.tk.eval("::msgcat::mclocale en")
+    except tk.TclError:
+        pass
     LauncherApp(root)
     root.mainloop()
 
