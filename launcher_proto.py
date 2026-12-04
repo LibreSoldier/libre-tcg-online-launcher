@@ -887,10 +887,10 @@ MODS_FILE = "client-mods.json"
 MODS_CACHE_DIR = CONFIG_DIR / "mods"         # downloads, kept so switching servers needs no re-download
 MOD_PREFS_FILE = CONFIG_DIR / "mods.json"    # client mods the player added + optional mods per server
 # Optional client mods ("+ Add Mods"). Same format as client-mods.json, plus "description".
-# A GitHub-hosted index for now; LIBRETCG_MODS_CATALOG overrides it (e.g. a website later).
-MODS_CATALOG_URL = os.environ.get(
-    "LIBRETCG_MODS_CATALOG",
-    "https://raw.githubusercontent.com/LibreSoldier/libre-tcg-mods/main/catalog.json")
+# Libre's Mod Catalog: a GitHub-hosted index for now; LIBRE_MOD_CATALOG overrides it (e.g. a
+# website later). The older LIBRETCG_MODS_CATALOG name still works.
+MODS_CATALOG_URL = (os.environ.get("LIBRE_MOD_CATALOG") or os.environ.get("LIBRETCG_MODS_CATALOG") or
+                    "https://raw.githubusercontent.com/LibreSoldier/libre-tcg-mods/main/catalog.json")
 MOD_META = "mod.json"                         # metadata stored next to each cached mod file
 # A mod's list entry may have "description" (text) and "logo" (http(s) URL of a PNG, best
 # square 256x256, at most LOGO_LIMIT bytes; smoothly shrunk to LOGO_SIZE next to the mod's
@@ -3508,7 +3508,7 @@ class AddModsWindow:
         self.btn_add = ttk.Button(bar, text="Install", command=self.install_selected, state="disabled")
         self.btn_add.pack(side="left")
         ttk.Button(bar, text="Install from file…", command=self.install_file).pack(side="left", padx=(6, 0))
-        self.info = ttk.Label(bar, text="Loading the catalog…", foreground="#666")
+        self.info = ttk.Label(bar, text="Loading Libre's Mod Catalog…", foreground="#666")
         self.info.pack(side="left", padx=(12, 0))
         ttk.Button(bar, text="Close", command=win.destroy).pack(side="right")
         self._load()
@@ -3531,7 +3531,7 @@ class AddModsWindow:
             if not self.win.winfo_exists():
                 return
             if "error" in result:
-                self.info.configure(text=f"Could not read the catalog: {result['error']}")
+                self.info.configure(text=f"Could not read Libre's Mod Catalog: {result['error']}")
                 return
             self.mods = [m for m in result["mods"] if not m.get("optional")]
             self._fill()
@@ -3549,8 +3549,8 @@ class AddModsWindow:
                 status = "Update" if status == "Outdated" else ""
             self.tree.insert("", "end", iid=str(i), text=mod["name"],
                              values=(mod["version"], status, urllib.parse.urlsplit(mod["url"]).netloc))
-        self.info.configure(text=f"{len(self.mods)} mod(s) in the catalog" if self.mods
-                            else "The catalog has no mods yet.")
+        self.info.configure(text=f"{len(self.mods)} mod(s) in Libre's Mod Catalog" if self.mods
+                            else "Libre's Mod Catalog has no mods yet.")
 
     def _selected(self):
         sel = self.tree.selection()
