@@ -42,7 +42,7 @@ class ModsTest(unittest.TestCase):
         lp.BEPINEX_URL = zip_path.as_uri()
         lp.BEPINEX_SHA256 = sha(buf.getvalue())
 
-    def mod(self, guid="libretcg.mod", version="0.2.0", data=b"dll-0.2.0", name="LibreTCG Mod"):
+    def mod(self, guid="libre.support", version="0.2.0", data=b"dll-0.2.0", name="Libre's Support Mod"):
         path = self.files / f"{guid}-{version}.dll"
         path.write_bytes(data)
         return {"guid": guid, "name": name, "version": version, "file": "LibreTcgMod.dll",
@@ -97,7 +97,7 @@ class ModsTest(unittest.TestCase):
         self.assertTrue(plan["bepinex"])
         self.assertTrue(lp.plan_needs_consent(plan))
         lp.apply_mod_sync(plan, self.game)
-        active = self.game / "BepInEx/plugins/libretcg.mod/LibreTcgMod.dll"
+        active = self.game / "BepInEx/plugins/libre.support/LibreTcgMod.dll"
         self.assertEqual(active.read_bytes(), b"dll-0.2.0")
         self.assertTrue(lp.plan_is_empty(lp.plan_mod_sync(server_a, self.game)))
 
@@ -107,18 +107,18 @@ class ModsTest(unittest.TestCase):
 
         # Server without mods: launcher mods are disabled, not deleted
         plan = lp.plan_mod_sync(None, self.game)
-        self.assertEqual(plan["disable"], ["libretcg.mod"])
+        self.assertEqual(plan["disable"], ["libre.support"])
         self.assertFalse(lp.plan_needs_consent(plan))
         lp.apply_mod_sync(plan, self.game)
         self.assertFalse(active.exists())
-        self.assertTrue((self.game / "BepInEx/plugins.disabled/libretcg.mod/LibreTcgMod.dll").exists())
+        self.assertTrue((self.game / "BepInEx/plugins.disabled/libre.support/LibreTcgMod.dll").exists())
 
         # Back to server A: re-enabled from the cache, no new consent needed
         plan = lp.plan_mod_sync(server_a, self.game)
         self.assertFalse(lp.plan_needs_consent(plan))
         lp.apply_mod_sync(plan, self.game)
         self.assertTrue(active.exists())
-        self.assertFalse((self.game / "BepInEx/plugins.disabled/libretcg.mod").exists())
+        self.assertFalse((self.game / "BepInEx/plugins.disabled/libre.support").exists())
 
         # Update: new version needs a download (consent) and reports the old version
         new = self.mod(version="0.3.0", data=b"dll-0.3.0")
@@ -149,11 +149,11 @@ class ModsTest(unittest.TestCase):
         key = lp.server_key({"versionURL": "http://h:8010"})
         self.assertEqual(key, "http://h:8010/")
         self.prefs.client = {"client.mod": client, "opt.mod": clash}
-        self.assertEqual([m["guid"] for m in lp.desired_mods(server, key, self.prefs)], ["libretcg.mod", "client.mod"])
+        self.assertEqual([m["guid"] for m in lp.desired_mods(server, key, self.prefs)], ["libre.support", "client.mod"])
         self.assertEqual([m["guid"] for m in lp.new_optional_offers(server, key, self.prefs)], ["opt.mod"])
         self.prefs.set_optional(key, "opt.mod", True)
         self.assertEqual([m["guid"] for m in lp.desired_mods(server, key, self.prefs)],
-                         ["libretcg.mod", "opt.mod", "client.mod"])
+                         ["libre.support", "opt.mod", "client.mod"])
         self.assertEqual(lp.new_optional_offers(server, key, self.prefs), [])
         self.prefs.set_optional(key, "opt.mod", False)
         self.prefs.mark_offered(key, ["opt.mod"])
@@ -184,24 +184,24 @@ class ModsTest(unittest.TestCase):
         lp.cache_mod(self.mod())
         inv = lp.mod_inventory()
         R, S = lp.SERVER_REQUIRED, lp.SERVER_SUPPORTED
-        self.assertEqual(lp.mod_origins("libretcg.mod", [a, b, c], self.prefs, inv), (R, "A", "Yes"))
+        self.assertEqual(lp.mod_origins("libre.support", [a, b, c], self.prefs, inv), (R, "A", "Yes"))
         self.assertEqual(lp.mod_origins("opt.mod", [a, b, c], self.prefs, inv), (S, "C", "No"))
         self.assertEqual(lp.mod_origins("nobody.mod", [a, b, c], self.prefs, inv), ("Server", "-", "-"))
         self.prefs.remember_list(lp.server_key(b), {"mods": [new]})  # B wants a newer version
-        self.assertEqual(lp.mod_origins("libretcg.mod", [a, b, c], self.prefs, inv), (R, "Multiple", "No"))
+        self.assertEqual(lp.mod_origins("libre.support", [a, b, c], self.prefs, inv), (R, "Multiple", "No"))
         lp.cache_mod(new)
-        self.assertEqual(lp.mod_origins("libretcg.mod", [a, b, c], self.prefs, lp.mod_inventory()),
+        self.assertEqual(lp.mod_origins("libre.support", [a, b, c], self.prefs, lp.mod_inventory()),
                          (R, "Multiple", "Yes"))
         # C only supports it: still Required; the mod menu lists who requires and who supports
         self.prefs.remember_list(lp.server_key(c), {"mods": [dict(self.mod(), optional=True)]})
-        self.assertEqual(lp.mod_origins("libretcg.mod", [c, a, b], self.prefs, lp.mod_inventory()),
+        self.assertEqual(lp.mod_origins("libre.support", [c, a, b], self.prefs, lp.mod_inventory()),
                          (R, "Multiple", "Yes"))
-        self.assertEqual(lp.mod_origins("libretcg.mod", [c], self.prefs, lp.mod_inventory()), (S, "C", "Yes"))
-        uses = lp.mod_server_uses("libretcg.mod", [c, a, b], self.prefs)
+        self.assertEqual(lp.mod_origins("libre.support", [c], self.prefs, lp.mod_inventory()), (S, "C", "Yes"))
+        uses = lp.mod_server_uses("libre.support", [c, a, b], self.prefs)
         self.assertEqual([(u["server"], u["required"], u["version"], u["on"]) for u in uses],
                          [("A", True, "0.2.0", True), ("B", True, "0.3.0", True), ("C", False, "0.2.0", False)])
-        self.prefs.set_optional(lp.server_key(c), "libretcg.mod", True)
-        self.assertTrue(lp.mod_server_uses("libretcg.mod", [c], self.prefs)[0]["on"])
+        self.prefs.set_optional(lp.server_key(c), "libre.support", True)
+        self.assertTrue(lp.mod_server_uses("libre.support", [c], self.prefs)[0]["on"])
 
     def test_inventory_and_status(self):
         old, new = self.mod(), self.mod(version="0.3.0", data=b"dll-0.3.0")
@@ -210,12 +210,12 @@ class ModsTest(unittest.TestCase):
         self.assertEqual(lp.mod_status(new, lp.mod_inventory()), ("Outdated", "0.2.0"))
         lp.cache_mod(new)
         self.assertEqual(lp.mod_status(new, lp.mod_inventory()), ("Installed", "0.3.0"))
-        self.assertEqual(sorted(v["version"] for v in lp.mod_inventory()["libretcg.mod"]), ["0.2.0", "0.3.0"])
+        self.assertEqual(sorted(v["version"] for v in lp.mod_inventory()["libre.support"]), ["0.2.0", "0.3.0"])
         lp.apply_mod_sync(lp.plan_mod_sync([new], self.game), self.game)
-        lp.forget_mod("libretcg.mod", self.game)
+        lp.forget_mod("libre.support", self.game)
         self.assertEqual(lp.mod_inventory(), {})
-        self.assertFalse((self.game / "BepInEx/plugins/libretcg.mod").exists())
-        self.assertNotIn("libretcg.mod", lp.read_mods_record(self.game))
+        self.assertFalse((self.game / "BepInEx/plugins/libre.support").exists())
+        self.assertNotIn("libre.support", lp.read_mods_record(self.game))
         with self.assertRaises(ValueError):
             lp.forget_mod("../x")
 
@@ -231,11 +231,11 @@ class ModsTest(unittest.TestCase):
         self.assertEqual((self.game / "BepInEx/plugins/local.My-Plugin/My-Plugin.dll").read_bytes(), b"local")
 
     def test_read_plugin_info(self):
-        # Same layout the C# compiler emits for [BepInPlugin("libretcg.mod", "LibreTCG Mod", "0.2.0")]
-        blob = b"MZ junk \x01\x00\x0clibretcg.mod\x0cLibreTCG Mod\x050.2.0\x00\x00 more"
+        # Same layout the C# compiler emits for [BepInPlugin("libre.support", "Libre's Support Mod", "1.1.0")]
+        blob = b"MZ junk \x01\x00\x0dlibre.support\x13Libre's Support Mod\x051.1.0\x00\x00 more"
         dll = self.files / "p.dll"
         dll.write_bytes(blob)
-        self.assertEqual(lp.read_plugin_info(dll), ("libretcg.mod", "LibreTCG Mod", "0.2.0"))
+        self.assertEqual(lp.read_plugin_info(dll), ("libre.support", "Libre's Support Mod", "1.1.0"))
         dll.write_bytes(b"\x01\x00\x03abc\x03def\x03xyz")  # third string is not a version
         self.assertIsNone(lp.read_plugin_info(dll))
         repo = Path.home() / "Games/libre-tcg-mod"
