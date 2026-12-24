@@ -24,6 +24,10 @@ the launcher rewrites the connection lines of the game's `cake.cfg` and starts t
 - **Share servers** as text (*Copy Info* / *Paste Info*) or as a `.cfg` file (*Import File* / *Export File*)
 - **Settings**: finds the game automatically (or browse to it), with a read-only check of `cake.cfg`.
   On Linux you can choose the Wine build, prefix and environment variables.
+- **Client patching**: some servers (such as PTCGO Revival) update the game files to their own build when you connect.
+  The launcher marks them with ⚠ (hover for details), also flags servers whose update is misconfigured (the game would get
+  stuck on its update screen), and puts the original game files back before you connect to any other server. No need to
+  use the game's "reset client update" option first. The launcher never applies a server's patch itself: the game does.
 - **Safe**: the original `cake.cfg` is backed up once (`cake.cfg.launcher-backup`) and can be restored from Settings
 
 ## Requirements
@@ -86,6 +90,7 @@ to 1.1.1.1 or 8.8.8.8 (port 443) and closing it right away, without sending any 
 | | Location |
 |---|---|
 | Servers, settings, country cache and flags | Windows `%APPDATA%\ptcgo-launcher` · macOS `~/Library/Application Support/ptcgo-launcher` · Linux `~/.config/ptcgo-launcher` |
+| Copy of the original game files (for client patching) | `client-stock` in the folder above, made once while the game is unmodified |
 | Backup of the original `cake.cfg` | next to `cake.cfg`, as `cake.cfg.launcher-backup` |
 
 Once the game is found, the launcher shows the game's own icon, read from your installation and kept only on your computer.

@@ -20,6 +20,7 @@ read-only access check. Runs on Linux (Wine), Windows and macOS with the
 standard library only (macOS: use the python.org Python for a working Tk).
 """
 
+import hashlib
 import ipaddress
 import json
 import os
@@ -40,7 +41,7 @@ import zlib
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-APP_VERSION = "1.2"
+APP_VERSION = "1.3"
 BASE_NAME = "Libre's TCG Online Launcher"  # shown until the game is found
 GAME_NAME = "PTCGO Launcher"                # shown once the user's own PTCGO copy is found
 APP_NAME = BASE_NAME                        # current display name (dialog titles read it at call time)
@@ -184,7 +185,9 @@ def build_cake_preview(server, cake_path=None):
 
 def _fetch_json(url):
     """GET url -> parsed JSON. HTTPError means "reachable"; ValueError means "not JSON"."""
-    with urllib.request.urlopen(url, timeout=PROBE_TIMEOUT) as resp:
+    # Our own User-Agent: some servers sit behind Cloudflare, which refuses Python's default (403).
+    req = urllib.request.Request(url, headers={"User-Agent": f"LibreTCGLauncher/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=PROBE_TIMEOUT) as resp:
         return json.loads(resp.read(65536).decode("utf-8", "replace"))
 
 
@@ -195,7 +198,9 @@ def _name_from_motd(motd):
         msg = msg.get("en_US") or msg.get("en") or next(iter(msg.values()), "")
     if not isinstance(msg, str):
         return ""
-    msg = re.sub(r"^\s*welcome to\s+(the\s+)?", "", msg.strip(), flags=re.I).strip(" !.")
+    msg = re.sub(r"^\s*welcome to\s+(the\s+)?", "", msg.strip(), flags=re.I)
+    # Only the name: stop at the end of the first clause ("X, an unofficial server. ...").
+    msg = re.split(r"[,!.;:\n]\s|[!\n]", msg + " ", maxsplit=1)[0].strip(" !.")
     return msg[:40]
 
 
@@ -227,7 +232,8 @@ def ping_bars(ping):
 def inspect(server):
     """Probes a server -> (status, name, net). See STATUS_STYLE for the statuses.
 
-    net = {"ip": resolved address or None, "ping": TCP connect time in ms or None}.
+    net = {"ip": resolved address or None, "ping": TCP connect time in ms or None,
+           "patch": server_patch_info() for a PTCGO server}.
     The ping is measured on the game port; if that is closed, on the HTTP port.
 
     A PTCGO server is recognised by <versionURL>config.json containing
@@ -269,6 +275,7 @@ def inspect(server):
             name = _name_from_motd(_fetch_json(base + "motd.json"))
         except (OSError, ValueError):
             pass
+        net["patch"] = server_patch_info(server)
     if not http_ok and not tcp_ok:
         return "offline", "", {"ip": ip, "ping": None}
     if not is_ptcgo:
@@ -490,6 +497,12 @@ def inspect_game(cake_path, servers=()):
     if exe.exists():
         info["exe"] = exe
         rows.append(("ok", "Game executable", str(exe)))
+        build = client_build(exe.parent) if exe.suffix.lower() == ".exe" else None
+        if build == STOCK_BUILD:
+            rows.append(("ok", "Client files", f"original (build {build})"))
+        elif build is not None:
+            rows.append(("warn", "Client files", f"build {build}, from a server's client patching. The launcher "
+                         "puts the original files back when connecting to a server that expects another build"))
     else:
         rows.append(("warn", "Game executable", f"not found next to {DATA_DIR}"))
     drive_c = next((p for p in cake.parents if p.name == "drive_c"), None)
@@ -700,6 +713,285 @@ def launch_game(info, settings):
 
 
 # --------------------------------------------------------------------------- #
+# Client patching: some servers (PTCGO Revival) update the game to their own build
+# through the game's updater. The game reads <versionURL>patch/manifest.json at start;
+# when "LatestWindowsClientVersion" differs from its build it runs the Refresher, which
+# replaces files in <Data>/Managed. A patched game then fails on every other server
+# (their manifest asks for 5815 and has no download), so before connecting elsewhere the
+# launcher puts the original files back. The launcher never applies a patch itself.
+# --------------------------------------------------------------------------- #
+STOCK_BUILD = int(EXPECTED_VERSION.rsplit(".", 1)[1])
+CLIENT_STOCK_DIR = CONFIG_DIR / "client-stock"   # copy of the game's original Managed files
+_BUILD_RE = re.compile(rb"2\x00\.\x009\x00[0-9]\x00\.\x00(?:[0-9]\x00){1,3}\.\x00((?:[0-9]\x00){3,6})")
+
+
+def managed_dir(game_dir):
+    return Path(game_dir) / DATA_DIR / "Managed"
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def client_build(game_dir):
+    """The game's build number. A patched pie-src.dll carries its own ("2.95.0.5840"); the
+    original doesn't (it reads cake.cfg's version=), so no number in it means STOCK_BUILD."""
+    try:
+        data = (managed_dir(game_dir) / "pie-src.dll").read_bytes()
+    except OSError:
+        return None
+    builds = {int(m.group(1).decode("utf-16le")) for m in _BUILD_RE.finditer(data)}
+    return max(builds) if builds else STOCK_BUILD
+
+
+def _server_patch_manifest(server):
+    """(build, download link) from <versionURL>patch/manifest.json: the build the server's
+    game updater asks for (LatestWindowsClientVersion) and where the Windows patch is
+    (WindowsClientDownloadLink). (None, None) when there is no readable manifest."""
+    try:
+        manifest = _fetch_json(server["versionURL"] + "patch/manifest.json")
+        build = manifest.get("LatestWindowsClientVersion")
+        link = manifest.get("WindowsClientDownloadLink")
+        return (int(build) if build is not None else None), (link if isinstance(link, str) and link else None)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None, None
+
+
+def server_patch(server):
+    """(build, download link) the server's game updater announces; (None, None) without a manifest."""
+    return _server_patch_manifest(server)
+
+
+def server_client_build(server):
+    """The build the server's game updater asks for, or None when it has no readable manifest."""
+    return _server_patch_manifest(server)[0]
+
+
+PATCH_INFO_MAX_AGE = 300  # seconds a server's patch manifest is trusted (the status refresh is every 10 s)
+_patch_info_cache = {}    # versionURL -> (time, result of server_patch_info)
+_patch_info_lock = threading.Lock()
+
+
+def server_patch_info(server, max_age=PATCH_INFO_MAX_AGE):
+    """How the server treats the game's files, for the warning icon:
+    None = the original game (no manifest, or it asks for STOCK_BUILD);
+    ("patching", build) = client patching: the game updates itself to the server's build;
+    ("broken", build) = it asks for another build but offers no download, so the game
+    gets stuck on its update screen. Cached for max_age seconds per versionURL."""
+    key = server["versionURL"]
+    now = time.monotonic()
+    with _patch_info_lock:
+        cached = _patch_info_cache.get(key)
+    if cached and now - cached[0] < max_age:
+        return cached[1]
+    build, link = _server_patch_manifest(server)
+    if build is None or build == STOCK_BUILD:
+        info = None
+    else:
+        info = ("patching" if link else "broken", build)
+    with _patch_info_lock:
+        _patch_info_cache[key] = (now, info)
+    return info
+
+
+def patch_warning(info):
+    """(color, short text, long text) for server_patch_info's result, or None."""
+    if not info:
+        return None
+    kind, build = info
+    if kind == "patching":
+        return ("#ef6c00", "client patching",
+                f"Uses client patching: when it connects, the game updates itself to the build this server "
+                f"announces ({build}). The launcher puts the original files back before you connect to another server.")
+    return ("#c62828", "game can't update",
+            f"Asks for game build {build} but offers no download: the game will get stuck on its "
+            "update screen. The server's patch/manifest.json is probably misconfigured.")
+
+
+def _stock_record(store):
+    """{file name: sha256} of a copy of the original files, or None."""
+    try:
+        record = json.loads((Path(store) / "files.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) and record else None
+
+
+def capture_stock_client(game_dir, store=None):
+    """Keeps a copy of the game's original Managed files, once and only while the game is
+    the original build, so they can be put back after a server patches the game."""
+    store = Path(store or CLIENT_STOCK_DIR)
+    if _stock_record(store) or client_build(game_dir) != STOCK_BUILD:
+        return False
+    tmp = store.with_name(store.name + ".tmp")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    record = {}
+    for path in sorted(managed_dir(game_dir).iterdir()):
+        if path.is_file() and not path.is_symlink():
+            shutil.copy2(path, tmp / path.name)
+            record[path.name] = _sha256_file(tmp / path.name)
+    (tmp / "files.json").write_text(json.dumps(record, indent=1), encoding="utf-8")
+    shutil.rmtree(store, ignore_errors=True)
+    os.replace(tmp, store)
+    return True
+
+
+def _replace_file(source, target, sha):
+    """Copies source over target atomically, checking the copy first."""
+    tmp = target.with_name(target.name + ".launcher-tmp")
+    shutil.copy2(source, tmp)
+    if _sha256_file(tmp) != sha:
+        tmp.unlink(missing_ok=True)
+        raise OSError(f"the copy of {source.name} doesn't match the original")
+    os.replace(tmp, target)
+
+
+def restore_stock_client(game_dir, store=None):
+    """Puts the original Managed files back, from the launcher's copy or else from the
+    orig<build>/ folder a patch leaves behind. Returns the names of the files replaced."""
+    managed = managed_dir(game_dir)
+    store = Path(store or CLIENT_STOCK_DIR)
+    record = _stock_record(store)
+    if record is None:
+        store = managed / f"orig{STOCK_BUILD}"
+        record = {p.name: _sha256_file(p) for p in sorted(store.glob("*")) if p.is_file()} \
+            if store.is_dir() else None
+    if not record:
+        raise OSError("the original game files were not found. Use the game's own \"reset client update\" "
+                      "option on the server that patched it, or reinstall the game")
+    replaced = []
+    for name, sha in record.items():
+        target = managed / name
+        if target.is_file() and _sha256_file(target) == sha:
+            continue
+        _replace_file(store / name, target, sha)
+        replaced.append(name)
+    if client_build(game_dir) != STOCK_BUILD:
+        raise OSError("the game files were restored, but the game still isn't the original build")
+    return replaced
+
+
+CLIENT_PATCHES_FILE = CONFIG_DIR / "client-patches.json"  # which server's patch each patched game is
+
+
+def _load_patch_record(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    if not isinstance(data.get("patches"), dict):
+        data["patches"] = {}
+    return data
+
+
+def _save_patch_record(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def installed_patch(game_dir, record=None):
+    """The download link of the patch installed in the game, as recorded when the launcher
+    saw a server patch it, or None (original game, or a patch the launcher never saw)."""
+    try:
+        sha = _sha256_file(managed_dir(game_dir) / "pie-src.dll")
+    except OSError:
+        return None
+    entry = _load_patch_record(record or CLIENT_PATCHES_FILE)["patches"].get(sha)
+    return entry.get("link") if isinstance(entry, dict) else None
+
+
+def sync_client_for_server(game_dir, server_build, server_link=None, store=None, record=None):
+    """Before connecting: keeps a copy of the original files, and puts them back when a
+    server's client patch is installed but the target server asks for another build (or
+    has no manifest).
+
+    A patch is identified by its build number and by the server's download link
+    (WindowsClientDownloadLink): two servers could announce the same number with different
+    files, and the game itself only compares numbers. So when the launcher sends the game to
+    a patching server it notes the link ("pending"); on the next sync, if the game became that
+    build, its pie-src.dll hash is recorded as that link's patch. A patch the launcher never
+    saw being installed is matched by number only.
+    Returns (build after the sync, [files restored])."""
+    record_path = Path(record or CLIENT_PATCHES_FILE)
+    data = _load_patch_record(record_path)
+    changed = False
+    build = client_build(game_dir)
+    sha = None
+    if build is not None and build != STOCK_BUILD:
+        try:
+            sha = _sha256_file(managed_dir(game_dir) / "pie-src.dll")
+        except OSError:
+            pass
+    pending = data.pop("pending", None)
+    changed = pending is not None
+    if (isinstance(pending, dict) and sha and pending.get("build") == build
+            and sha not in data["patches"]):
+        data["patches"][sha] = {"build": build, "link": pending.get("link"), "server": pending.get("server")}
+
+    def done(result):
+        if server_build is not None and server_build != STOCK_BUILD and server_link and result[0] != server_build:
+            # The game will update itself from this server: remember whose patch it gets.
+            data["pending"] = {"build": server_build, "link": server_link, "server": server_link.split("/patch/")[0]}
+        if changed or "pending" in data:
+            _save_patch_record(record_path, data)
+        return result
+
+    if build is None:
+        return done((None, []))
+    if build == STOCK_BUILD:
+        capture_stock_client(game_dir, store)
+        return done((build, []))
+    if server_build == build:
+        known = data["patches"].get(sha, {}).get("link") if sha else None
+        if known is None or server_link is None or known == server_link:
+            return done((build, []))   # the server that patched it: keep its patch
+    return done((STOCK_BUILD, restore_stock_client(game_dir, store)))
+
+
+def client_change_for_server(game_dir, server_build, server_link=None, record=None):
+    """How connecting to a server will change the game's files: "restore" (the launcher puts the
+    original files back), "update" (the game's updater installs the server's patch) or None.
+    Either one must not happen under a running game: it keeps reading those files."""
+    build = client_build(game_dir)
+    if build is None:
+        return None
+    if build == STOCK_BUILD:
+        return "update" if server_build not in (None, STOCK_BUILD) else None
+    known = installed_patch(game_dir, record)
+    if build == server_build and (known is None or server_link is None or known == server_link):
+        return None
+    return "restore"
+
+
+def other_game_running(game_dir):
+    """Whether the game (or its updater) from this folder is running, including the game
+    the Refresher reopens after patching. Wine and Windows; always False on macOS."""
+    names = [GAME_EXE.lower(), "refresher.exe"]
+    try:
+        if IS_WINDOWS:
+            out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True,
+                                 timeout=5).stdout.lower()
+            return any(f'"{n}"' in out for n in names)
+        if IS_MAC:
+            return False
+        out = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    folder = Path(game_dir).name.lower()
+    return any(folder in line and any(n in line for n in names) for line in out.lower().splitlines())
+
+
+# --------------------------------------------------------------------------- #
 # Persistence
 # --------------------------------------------------------------------------- #
 class Store:
@@ -752,6 +1044,44 @@ class Settings:
 # --------------------------------------------------------------------------- #
 # UI
 # --------------------------------------------------------------------------- #
+class Tooltip:
+    """A small window with text shown while the mouse rests on a widget. text is a string,
+    or a function of the <Motion> event returning one (for a row of a Treeview); empty = none."""
+
+    def __init__(self, widget, text="", delay=400):
+        self.widget, self.text, self.delay = widget, text, delay
+        self.win = self.job = None
+        self.shown = ""
+        widget.bind("<Motion>", self._move, add="+")
+        widget.bind("<Leave>", lambda e: self._hide(), add="+")
+        widget.bind("<ButtonPress>", lambda e: self._hide(), add="+")
+
+    def _move(self, event):
+        text = self.text(event) if callable(self.text) else self.text
+        if text == self.shown and (self.win or self.job):
+            return
+        self._hide()
+        if text:
+            self.shown = text
+            self.job = self.widget.after(self.delay, lambda: self._show(event.x_root, event.y_root))
+
+    def _show(self, x, y):
+        self.job = None
+        self.win = tk.Toplevel(self.widget)
+        self.win.wm_overrideredirect(True)
+        self.win.wm_geometry(f"+{x + 12}+{y + 16}")
+        tk.Label(self.win, text=self.shown, justify="left", wraplength=360, background="#ffffe0",
+                 relief="solid", borderwidth=1, padx=6, pady=4).pack()
+
+    def _hide(self):
+        if self.job:
+            self.widget.after_cancel(self.job)
+        if self.win:
+            self.win.destroy()
+        self.job = self.win = None
+        self.shown = ""
+
+
 class LauncherApp:
     def __init__(self, root):
         self.root = root
@@ -855,6 +1185,9 @@ class LauncherApp:
         self.status_lbl.grid(row=0, column=3, sticky="w")
         self.net_lbl = ttk.Label(top, compound="left", width=16)  # flag + signal bars + ping
         self.net_lbl.grid(row=0, column=4, sticky="w")
+        self.patch_lbl = tk.Label(top, text="", font=("TkDefaultFont", 13))  # ⚠ client patching
+        self.patch_lbl.grid(row=0, column=5, padx=(4, 0))
+        self.patch_tip = Tooltip(self.patch_lbl)
         self.last_lbl = ttk.Label(top, text="Last Played: -")
         self.last_lbl.grid(row=1, column=0, columnspan=5, sticky="w", pady=(4, 0))
         self.game_lbl = ttk.Label(top, text="Game: -")
@@ -919,6 +1252,7 @@ class LauncherApp:
         # Click = select the server (same as Saved Servers); double-click = connect to it.
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
         self.tree.bind("<Double-1>", self._on_tree_double_click)
+        Tooltip(self.tree, self._tree_tooltip)
         side = ttk.Frame(fb)
         side.grid(row=1, column=1, sticky="n", padx=(6, 0), pady=(6, 0))
         ttk.Button(side, text="▲", width=3, command=lambda: self._move(-1)).pack()
@@ -996,7 +1330,7 @@ class LauncherApp:
             ping = net.get("ping") if st not in ("testing", None) else None
             self.tree.insert("", "end", iid=s["name"], image=self._net_image(net.get("cc"), ping, st), values=(
                 "✓" if s.get("fallback", True) else "✗", s["name"], s["hostname"],
-                STATUS_STYLE[st][1], f"{ping} ms" if ping is not None else "-",
+                STATUS_STYLE[st][1] + (" ⚠" if self._patch_warning(s["name"]) else ""), f"{ping} ms" if ping is not None else "-",
                 relative_time(s.get("last_played"))))
         self._sync_tree_selection()
         self._refresh_header()
@@ -1017,6 +1351,9 @@ class LauncherApp:
             self.net_lbl.configure(image=self._net_image(cc, ping, status=False), text=" " + text)
         else:
             self.net_lbl.configure(image="", text="")
+        warning = self._patch_warning(saved["name"]) if saved else None
+        self.patch_lbl.configure(text="⚠" if warning else "", fg=warning[0] if warning else "black")
+        self.patch_tip.text = warning[2] if warning else ""
         self.last_lbl.configure(text=f"Last Played: {relative_time(saved.get('last_played'))}"
                                 if saved else "Last Played: -")
 
@@ -1093,6 +1430,19 @@ class LauncherApp:
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
         self._status(f"{what} copied to clipboard.")
+
+    def _tree_tooltip(self, event):
+        """The client patching warning of the row under the mouse, on its Status cell."""
+        if self.tree.identify_column(event.x) != "#4":  # status
+            return ""
+        warning = self._patch_warning(self.tree.identify_row(event.y))
+        return warning[2] if warning else ""
+
+    def _patch_warning(self, name):
+        """patch_warning() for a saved server's last probe, or None while untested or down."""
+        if self._shown_status(name) in ("testing", None, "offline", "no_internet", "not_ptcgo"):
+            return None
+        return patch_warning(self.net.get(name, {}).get("patch"))
 
     def _shown_status(self, name):
         """Status to display: remote servers are 'no internet' (not 'offline') while offline."""
@@ -1235,11 +1585,13 @@ class LauncherApp:
                     if s_st == "online":
                         chosen = s
                         break
-            self.events.put(("connect_done", target, st, chosen, results))
+            # Client patching: the build the server's game updater asks for (None = no manifest).
+            patch = server_patch(chosen or target)
+            self.events.put(("connect_done", target, st, chosen, results, patch))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _finish_connect(self, target, target_status, chosen, results):
+    def _finish_connect(self, target, target_status, chosen, results, patch=(None, None)):
         self.btn_connect.configure(state="normal")
         for name, st in results.items():
             if name:
@@ -1255,14 +1607,18 @@ class LauncherApp:
                 self._status("Connection cancelled.")
                 return
             chosen = target
-        self._apply_and_launch(chosen, fell_back=chosen is not target)
+        self._apply_and_launch(chosen, fell_back=chosen is not target, patch=patch)
 
-    def _apply_and_launch(self, server, fell_back):
+    def _apply_and_launch(self, server, fell_back, patch=(None, None)):
         label = server.get("name") or server["hostname"]
         rows, info = inspect_game(self.settings["game_path"], self.store.servers)
         if not info["cake"]:
             messagebox.showerror(APP_NAME, "The game's cake.cfg was not found.\n"
                                  "Set the game location in Settings… first.")
+            self._refresh_server_lists()
+            return
+        client_note = self._sync_client(info, label, patch)
+        if client_note is None:
             self._refresh_server_lists()
             return
         try:
@@ -1278,7 +1634,7 @@ class LauncherApp:
         self._refresh_server_lists()
         note = " (fallback - the selected server was offline)" if fell_back else ""
         if not self.settings["launch_game"]:
-            self._status(f"cake.cfg now points to '{label}'{note}. Backup: {backup.name}")
+            self._status(f"cake.cfg now points to '{label}'{note}. Backup: {backup.name}.{client_note}")
             return
         try:
             how = launch_game(info, self.settings)
@@ -1286,9 +1642,41 @@ class LauncherApp:
             messagebox.showerror(APP_NAME, f"cake.cfg points to '{label}', but the game could not be "
                                  f"started:\n{e}")
             return
-        self._status(f"Connected to '{label}'{note} - starting the game ({how}).")
+        self._status(f"Connected to '{label}'{note} - starting the game ({how}).{client_note}")
         if self.settings["close_after_launch"]:
             self.root.after(1500, self.root.destroy)
+
+    def _sync_client(self, info, label, patch):
+        """Client patching, before connecting: puts the game's original files back when another
+        server's patch is installed. Returns a note for the status bar, or None to cancel."""
+        exe = info.get("exe")
+        if not exe or exe.suffix.lower() != ".exe":
+            return ""
+        game_dir = exe.parent
+        server_build, server_link = patch
+        change = client_change_for_server(game_dir, server_build, server_link)
+        if change and other_game_running(game_dir):
+            why = ("the game files were changed by another server's client patching, and they must be put "
+                   "back first" if change == "restore" else
+                   f"this server uses client patching: the game will update its files to build {server_build}")
+            messagebox.showerror(APP_NAME, f"The game is open. To connect to '{label}', {why}, which would "
+                                 "break the open game.\n\nClose the game, then connect again.")
+            self._status("Connection cancelled - close the game first.")
+            return None
+        try:
+            build, restored = sync_client_for_server(game_dir, server_build, server_link)
+        except OSError as e:
+            if not messagebox.askyesno(APP_NAME, "Another server's client patching changed the game files, and "
+                                       f"they could not be put back:\n{e}\n\nOn '{label}' the game will "
+                                       "probably get stuck updating. Continue anyway?", icon="warning"):
+                self._status("Connection cancelled.")
+                return None
+            return ""
+        if restored:
+            return "\nRestored the original game files (changed by another server's client patching)."
+        if build is not None and build != STOCK_BUILD:
+            return f"\nThe game is this server's patched build {build}."
+        return ""
 
     def _server_text(self):
         """(cake.cfg lines, label) for the selected server or the form, or None."""
