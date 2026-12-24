@@ -166,6 +166,19 @@ class ClientPatchTest(unittest.TestCase):
             lp.server_patch_info(server, max_age=0)
             self.assertEqual(fetch.call_count, 2)
 
+    def test_updater_took_over(self):
+        with mock.patch.object(lp, "bepinex_state", return_value="installed"), \
+             mock.patch.object(lp, "other_game_running", return_value=True):
+            self.assertTrue(lp.updater_took_over(self.game, 100.0, now=130.0))
+            self.assertFalse(lp.updater_took_over(self.game, 100.0, now=100.0 + lp.UPDATER_WINDOW + 1))  # played
+            self.assertFalse(lp.updater_took_over(None, 100.0, now=130.0))
+        with mock.patch.object(lp, "bepinex_state", return_value="installed"), \
+             mock.patch.object(lp, "other_game_running", return_value=False):
+            self.assertFalse(lp.updater_took_over(self.game, 100.0, now=130.0))   # just closed
+        with mock.patch.object(lp, "bepinex_state", return_value="missing"), \
+             mock.patch.object(lp, "other_game_running", return_value=True):
+            self.assertFalse(lp.updater_took_over(self.game, 100.0, now=130.0))   # no mods to lose
+
     @unittest.skipIf(lp.IS_WINDOWS or lp.IS_MAC, "ps-based check")
     def test_other_game_running(self):
         game = Path("/x/PokemonTradingCardGameOnline")

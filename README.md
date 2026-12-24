@@ -28,6 +28,7 @@ the launcher rewrites the connection lines of the game's `cake.cfg` and starts t
   The launcher marks them with ⚠ (hover for details), also flags servers whose update is misconfigured (the game would get
   stuck on its update screen), and puts the original game files back before you connect to any other server. No need to
   use the game's "reset client update" option first. The launcher never applies a server's patch itself: the game does.
+  The game's updater reopens the game without the mods; the launcher tells you, and the next Connect loads them again.
 - **Safe**: the original `cake.cfg` is backed up once (`cake.cfg.launcher-backup`) and can be restored from Settings
 
 ## Requirements
