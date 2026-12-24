@@ -2973,7 +2973,7 @@ class LauncherApp:
         self._refresh_server_lists()
         note = " (fallback - the selected server was offline)" if fell_back else ""
         if not self.settings["launch_game"]:
-            self._status(f"cake.cfg now points to '{label}'{note}. Backup: {backup.name}")
+            self._status(f"cake.cfg now points to '{label}'{note}. Backup: {backup.name}.{getattr(self, 'client_note', '')}")
             return
         try:
             how, proc = launch_game(info, self.settings)
